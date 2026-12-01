@@ -1,6 +1,6 @@
 (function(global){
   const content={
-    version:'v2.17.44',
+    version:'v2.17.45',
     title:'BOM 轉檔與安檢操作 SOP',
     updated:'2026-12-01',
     optimizations:[
