@@ -157,6 +157,15 @@ function handleLineEvent_(event) {
 function handleLineText_(event, groupId, userId, rawText) {
   const text = String(rawText).trim();
   const current = getLinePending_(groupId, userId);
+  // 轉盤已選好日期、正在等名稱時，對方回「#新增行程 名稱」（沒寫日期）：當成名稱，沿用已選的日期，不要白白取消
+  if (current && current.kind === 'calAdd' && LINE_CAL_ADD_PREFIX.test(text)) {
+    const rest = text.replace(LINE_CAL_ADD_PREFIX, '').trim();
+    const firstToken = rest.split(/\s+/)[0];
+    if (rest && !parseCalendarDayRange_(firstToken, taipeiParts_(calendarNow_()).day)) {
+      if (addCalendarEventFromPicker_(event, userId, current, rest)) CacheService.getScriptCache().remove(`LINE_PENDING_${groupId}_${userId}`);
+      return;
+    }
+  }
   if (current && (current.kind === 'calAdd' || current.kind === 'calRange') &&
       (LINE_MENU_PATTERN.test(text) || LINE_CAL_MENU_PATTERN.test(text) || LINE_CAL_ADD_PREFIX.test(text) || LINE_REPORT_PREFIX.test(text) || LINE_UPDATE_PREFIX.test(text) || /^[#＃]\s*取消\s*$/.test(text))) {
     CacheService.getScriptCache().remove(`LINE_PENDING_${groupId}_${userId}`);

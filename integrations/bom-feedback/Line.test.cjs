@@ -1207,6 +1207,18 @@ test('created and edited timed events offer duration buttons that only change th
   assert(w.lastReply().includes('沒有時長可改'), 'All-day event should be refused');
 });
 
+test('while a picker waits for a name, "#新增行程 名稱" without a date is used as the name', () => {
+  const w = calendarWorld();
+  w.post([postback(w, 'cal=add&mode=allday', { date: '2026-10-15' })]);
+  w.post([w.text('#新增行程 親職日')]);
+  const ev = w.cal.events[0];
+  assert(ev && ev.allDay && ev.title === '親職日' && ev.start.getTime() === tpe('2026-10-15T00:00:00').getTime(), 'Should reuse the picked date');
+  const w2 = calendarWorld();
+  w2.post([postback(w2, 'cal=add&mode=allday', { date: '2026-10-15' })]);
+  w2.post([w2.text('#新增行程 10/20 出差')]);
+  assert(w2.cal.events[0].title === '出差' && w2.cal.events[0].start.getTime() === tpe('2026-10-20T00:00:00').getTime(), 'A typed date must still win');
+});
+
 test('range picker: start day card, then end day, then name', () => {
   const w = calendarWorld();
   w.post([postback(w, 'cal=add&mode=range1', { date: '2026-10-15' })]);
