@@ -1142,6 +1142,71 @@ test('timed picker creates a one-hour event at the chosen time', () => {
   assert(findActions(lastMessage(w).contents).some((a) => a.data === 'cal=edit&id=C001' && a.mode === 'datetime'), 'Timed edit picker should be datetime');
 });
 
+test('timed picker offers duration buttons; pressing one sets the end time before the name', () => {
+  const w = calendarWorld();
+  w.post([postback(w, 'cal=add&mode=timed', { datetime: '2026-10-15T15:00' })]);
+  const qr = lastMessage(w).quickReply.items.map((i) => i.action);
+  assert(qr.length === 6 && qr.every((a) => a.type === 'postback' && a.label.length <= 20), 'Duration quick replies wrong: ' + JSON.stringify(qr));
+  assert(qr.some((a) => a.data === 'cal=dur&min=180') && qr.some((a) => a.data === 'cal=dur&min=0'), 'Missing 3h / custom button');
+  w.post([postback(w, 'cal=dur&min=180', {})]);
+  assert(w.lastReply().includes('15:00-18:00') && w.lastReply().includes('要記什麼行程'), 'Duration prompt wrong: ' + w.lastReply());
+  w.post([w.text('保母請假')]);
+  const ev = w.cal.events[0];
+  assert(ev.start.getTime() === tpe('2026-10-15T15:00:00').getTime() && ev.end.getTime() === tpe('2026-10-15T18:00:00').getTime(), 'Event should be 15:00-18:00');
+});
+
+test('#結束 sets a custom end time; invalid, too-early and past-midnight values are refused', () => {
+  const w = calendarWorld();
+  w.post([postback(w, 'cal=add&mode=timed', { datetime: '2026-10-15T15:00' })]);
+  w.post([postback(w, 'cal=dur&min=0', {})]);
+  assert(w.lastReply().includes('#結束 18:00'), 'Custom hint missing');
+  w.post([w.text('#結束 abc')]);
+  assert(w.lastReply().includes('看不懂'), 'Bad value should be refused');
+  w.post([w.text('#結束 14:00')]);
+  assert(w.lastReply().includes('結束時間要晚於開始時間'), 'Early end should be refused');
+  w.post([w.text('#結束 17:30')]);
+  assert(w.lastReply().includes('15:00-17:30'), 'Custom end wrong: ' + w.lastReply());
+  w.post([w.text('會議')]);
+  assert(w.cal.events[0].end.getTime() === tpe('2026-10-15T17:30:00').getTime(), 'Custom end not saved');
+  const late = calendarWorld();
+  late.post([postback(late, 'cal=add&mode=timed', { datetime: '2026-10-15T22:00' })]);
+  late.post([postback(late, 'cal=dur&min=240', {})]);
+  assert(late.lastReply().includes('不能超過當天'), 'Past-midnight duration should be refused');
+});
+
+test('duration buttons need an active own pending add and ignore bad values', () => {
+  const w = calendarWorld();
+  w.post([postback(w, 'cal=dur&min=120', {})]);
+  assert(w.lastReply().includes('已過期'), 'No pending should be reported');
+  w.post([postback(w, 'cal=add&mode=timed', { datetime: '2026-10-15T09:00' })]);
+  const before = w.calls.replies.length;
+  w.post([postback(w, 'cal=dur&min=7', {})]);
+  w.post([postback(w, 'cal=dur&min=-60', {})]);
+  assert(w.calls.replies.length === before, 'Invalid minutes must stay silent');
+  w.post([postback(w, 'cal=dur&min=60', {}, 'Ubob')]);
+  assert(w.lastReply().includes('已過期'), 'Another user must not change my pending');
+});
+
+test('created and edited timed events offer duration buttons that only change the end time', () => {
+  const w = calendarWorld();
+  w.post([postback(w, 'cal=add&mode=timed', { datetime: '2026-10-15T15:00' })]);
+  w.post([w.text('保母請假')]);
+  const done = lastMessage(w);
+  assert(done.quickReply && done.quickReply.items.some((i) => i.action.data === 'cal=editdur&id=C001&min=180'), 'Done card should carry duration buttons');
+  w.post([postback(w, 'cal=editdur&id=C001&min=180', {})]);
+  const ev = w.cal.events[0];
+  assert(ev.start.getTime() === tpe('2026-10-15T15:00:00').getTime() && ev.end.getTime() === tpe('2026-10-15T18:00:00').getTime(), 'Edit duration wrong');
+  assert(w.lastReply().includes('現在'), 'Edit reply missing: ' + w.lastReply());
+  w.post([postback(w, 'cal=editdur&id=C001&min=60', {}, 'Ubob')]);
+  assert(w.lastReply().includes('不是你在 LINE 新增'), 'Other users must not edit');
+  assert(ev.end.getTime() === tpe('2026-10-15T18:00:00').getTime(), 'Event must stay unchanged');
+  w.post([postback(w, 'cal=add&mode=allday', { date: '2026-10-16' })]);
+  w.post([w.text('出差')]);
+  assert(!lastMessage(w).quickReply, 'All-day done card has no duration buttons');
+  w.post([postback(w, 'cal=editdur&id=C002&min=60', {})]);
+  assert(w.lastReply().includes('沒有時長可改'), 'All-day event should be refused');
+});
+
 test('range picker: start day card, then end day, then name', () => {
   const w = calendarWorld();
   w.post([postback(w, 'cal=add&mode=range1', { date: '2026-10-15' })]);
