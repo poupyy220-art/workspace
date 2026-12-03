@@ -277,6 +277,13 @@ function handleLineText_(event, groupId, userId, rawText) {
   // 用轉盤選好日期／時間後，下一句就是行程名稱
   const calPending = getLinePending_(groupId, userId);
   if (calPending && calPending.kind === 'calAdd') {
+    const endMatch = text.match(/^[#＃]\s*結束\s*(\S+)\s*$/);
+    if (endMatch && calPending.time) {
+      const parsedEnd = parseCalendarTimeRange_(`0:00-${endMatch[1]}`);
+      if (!parsedEnd || parsedEnd.end === null) lineReply_(event.replyToken, '看不懂結束時間，請照這個格式：#結束 18:00');
+      else setPendingEndMinutes_(event, groupId, userId, calPending, parsedEnd.end);
+      return;
+    }
     if (/^[#＃]/.test(text)) return;
     if (addCalendarEventFromPicker_(event, userId, calPending, text)) {
       CacheService.getScriptCache().remove(`LINE_PENDING_${groupId}_${userId}`);
@@ -1264,7 +1271,7 @@ function createCalendarEvent_(event, userId, rawText) {
   const today = taipeiParts_(calendarNow_()).day;
   const spec = parseCalendarSpec_(rawText, today);
   if (!spec.range || !spec.title) {
-    lineReply_(event.replyToken, '請照這個格式：\n#新增行程 10/15 14:00-15:00 P3 BOM 會議\n・不寫時間＝全天：#新增行程 10/15 出差\n・日期可寫 今天／明天／週五／下週一\n・跨天：#新增行程 10/15-10/17 出差\n・只寫開始時間＝1 小時');
+    lineReply_(event.replyToken, '請照這個格式：\n#新增行程 10/15 14:00-15:00 P3 BOM 會議\n・不寫時間＝全天：#新增行程 10/15 出差\n・日期可寫 今天／明天／週五／下週一\n・跨天：#新增行程 10/15-10/17 出差\n・只寫開始時間＝1 小時；要自訂寫 14:00-18:00');
     return;
   }
   if (spec.error) {
@@ -1327,7 +1334,9 @@ function insertCalendarEvent_(event, userId, spec, rawTitle) {
     return true;
   }
   const view = calendarEventView_(result.calEvent);
-  lineReplyMessages_(event.replyToken, [{ type: 'flex', altText: `已新增到工作行事曆：${describeCalendarEvent_(view)}`.slice(0, 390), contents: buildCalendarDoneCard_(view) }]);
+  const doneMessage = { type: 'flex', altText: `已新增到工作行事曆：${describeCalendarEvent_(view)}`.slice(0, 390), contents: buildCalendarDoneCard_(view) };
+  if (!view.allDay && view.endDay === view.startDay) doneMessage.quickReply = calendarDurationQuickReply_(`cal=editdur&id=${view.id}`);
+  lineReplyMessages_(event.replyToken, [doneMessage]);
   return true;
 }
 
@@ -1393,7 +1402,13 @@ function editCalendarEvent_(event, userId, rawId, rest) {
     }
   }
   if (title) calEvent.setTitle(title);
-  lineReply_(event.replyToken, `已更新 ✏️\n原本：${describeCalendarEvent_(before)}\n現在：${describeCalendarEvent_(calendarEventView_(calEvent))}`);
+  const after = calendarEventView_(calEvent);
+  const updated = { type: 'text', text: `已更新 ✏️\n原本：${describeCalendarEvent_(before)}\n現在：${describeCalendarEvent_(after)}` };
+  if (!after.allDay && after.endDay === after.startDay) {
+    updated.text += '\n⏱ 時長不對？按下面的按鈕調整';
+    updated.quickReply = calendarDurationQuickReply_(`cal=editdur&id=${id}`);
+  }
+  lineReplyMessages_(event.replyToken, [updated]);
 }
 
 function deleteCalendarEvent_(event, userId, rawId, confirmed) {
@@ -1471,6 +1486,73 @@ function calendarPicker_(style, label, data, mode, initialDay, minDay, maxDay) {
   return button;
 }
 
+// 轉盤只能選開始時間，所以選完後附一排「時長」快速按鈕；沒按＝1 小時
+const LINE_CAL_DURATIONS = [{ label: '30 分', min: 30 }, { label: '1 小時', min: 60 }, { label: '2 小時', min: 120 }, { label: '3 小時', min: 180 }, { label: '半天(4小時)', min: 240 }];
+
+function calendarDurationQuickReply_(prefix) {
+  const items = LINE_CAL_DURATIONS.map(function (item) {
+    return { type: 'action', action: { type: 'postback', label: item.label, data: `${prefix}&min=${item.min}` } };
+  });
+  items.push({ type: 'action', action: { type: 'postback', label: '自訂結束時間', data: `${prefix}&min=0` } });
+  return { items: items };
+}
+
+function parseDurationMinutes_(raw) {
+  if (!/^\d+$/.test(String(raw || ''))) return null;
+  const min = Number(raw);
+  return min === 0 || LINE_CAL_DURATIONS.some(function (item) { return item.min === min; }) ? min : null;
+}
+
+/** 新增流程中按時長按鈕：更新等待名稱的行程結束時間。 */
+function applyPendingDuration_(event, groupId, userId, data) {
+  const min = parseDurationMinutes_(data.min);
+  if (min === null) return;
+  const pending = getLinePending_(groupId, userId);
+  if (!pending || pending.kind !== 'calAdd' || !pending.time) {
+    lineReply_(event.replyToken, '這筆新增已過期，或不是你選的時間；請打「#行事曆」重新選時間。');
+    return;
+  }
+  if (min === 0) {
+    lineReply_(event.replyToken, `請直接打結束時間，例如：#結束 18:00\n（開始是 ${formatCalendarClock_(pending.time.start)}）`);
+    return;
+  }
+  setPendingEndMinutes_(event, groupId, userId, pending, pending.time.start + min);
+}
+
+function setPendingEndMinutes_(event, groupId, userId, pending, endMinutes) {
+  if (endMinutes <= pending.time.start || endMinutes > 1440) {
+    lineReply_(event.replyToken, '結束時間要晚於開始時間，而且不能超過當天 24:00，請再選一次。');
+    return;
+  }
+  pending.time.end = endMinutes;
+  putLinePending_(groupId, userId, pending);
+  lineReply_(event.replyToken, `${formatCalendarDay_(pending.range.start)} ${formatCalendarClock_(pending.time.start)}-${formatCalendarClock_(endMinutes)}\n要記什麼行程？直接回名稱（10 分鐘內有效）\n不新增請打「#取消」或「#小幫手」`);
+}
+
+/** 建好或改好之後再調整時長（只動結束時間，開始時間與日期不變）。 */
+function applyEventDuration_(event, userId, data) {
+  const id = String(data.id || '').toUpperCase();
+  const min = parseDurationMinutes_(data.min);
+  if (!/^C\d{3,}$/.test(id) || min === null) return;
+  const calEvent = loadEditableCalendarEvent_(event, userId, id);
+  if (!calEvent) return;
+  const before = calendarEventView_(calEvent);
+  if (before.allDay || before.endDay > before.startDay) {
+    lineReply_(event.replyToken, `${id} 是全天或跨天行程，沒有時長可改。`);
+    return;
+  }
+  if (min === 0) {
+    lineReply_(event.replyToken, `請打：#改行程 ${id} ${formatCalendarClock_(before.startMinutes)}-結束時間\n例如：#改行程 ${id} ${formatCalendarClock_(before.startMinutes)}-18:00`);
+    return;
+  }
+  if (before.startMinutes + min > 1440) {
+    lineReply_(event.replyToken, '超過當天 24:00，請選短一點的時長。');
+    return;
+  }
+  calEvent.setTime(calEvent.getStartTime(), new Date(calEvent.getStartTime().getTime() + min * 60000));
+  lineReply_(event.replyToken, `已更新 ✏️\n原本：${describeCalendarEvent_(before)}\n現在：${describeCalendarEvent_(calendarEventView_(calEvent))}`);
+}
+
 function parsePostbackData_(raw) {
   const out = Object.create(null);
   try {
@@ -1505,7 +1587,16 @@ function handleLinePostback_(event, groupId, userId) {
 }
 
 function handleCalendarPostback_(event, groupId, userId, data, params) {
-  if (['list', 'edit', 'add'].indexOf(data.cal) < 0) return;
+  if (['list', 'edit', 'add', 'dur', 'editdur'].indexOf(data.cal) < 0) return;
+  if (data.cal === 'dur' || data.cal === 'editdur') {
+    if (!userId || userId === 'unknown') {
+      lineReply_(event.replyToken, '無法識別使用者，請用「#改行程 編號 開始-結束」一次輸入。');
+      return;
+    }
+    if (data.cal === 'dur') applyPendingDuration_(event, groupId, userId, data);
+    else applyEventDuration_(event, userId, data);
+    return;
+  }
   if (data.cal === 'add' && ['allday', 'timed', 'range1', 'range2'].indexOf(data.mode) < 0) return;
   if (data.cal === 'add' && (!userId || userId === 'unknown')) {
     lineReply_(event.replyToken, '無法識別使用者，請用「#新增行程 日期 名稱」一次輸入。');
@@ -1573,11 +1664,17 @@ function handleCalendarPostback_(event, groupId, userId, data, params) {
     return;
   }
   putLinePending_(groupId, userId, { kind: 'calAdd', range: range, time: time });
-  lineReply_(event.replyToken, `${formatCalendarPick_(range, time)}\n要記什麼行程？直接回名稱（10 分鐘內有效）\n不新增請打「#取消」或「#小幫手」`);
+  const promptText = `${formatCalendarPick_(range, time)}\n要記什麼行程？直接回名稱（10 分鐘內有效）\n不新增請打「#取消」或「#小幫手」`;
+  if (time) {
+    // 轉盤只能選開始時間：附時長按鈕，沒按就是 1 小時
+    lineReplyMessages_(event.replyToken, [{ type: 'text', text: `${promptText}\n⏱ 不是 1 小時？先按下面的時長按鈕`, quickReply: calendarDurationQuickReply_('cal=dur') }]);
+    return;
+  }
+  lineReply_(event.replyToken, promptText);
 }
 
 function formatCalendarPick_(range, time) {
-  if (time) return `${formatCalendarDay_(range.start)} ${formatCalendarClock_(time.start)} 起（1 小時）`;
+  if (time) return `${formatCalendarDay_(range.start)} ${formatCalendarClock_(time.start)} 起（預設 1 小時，可按時長按鈕改）`;
   return range.end > range.start ? `${formatCalendarDay_(range.start)}～${formatCalendarDay_(range.end)} 全天` : `${formatCalendarDay_(range.start)} 全天`;
 }
 
