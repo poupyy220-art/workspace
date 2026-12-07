@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>料號管理中心 v2.17.45</title>
+<title>料號管理中心 v2.17.46</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;}
@@ -55,6 +55,17 @@ body{display:flex;background:#f0f4f8;}
 .card-tag.cloud{background:#d5f5e3;color:#1a6b3a;}
 .card-tag.local{background:#eaecee;color:#666;}
 .card-go{font-size:0.75em;color:#3498db;font-weight:bold;}
+.sticky-board{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 20px;align-items:start;padding-top:10px;margin-bottom:24px;max-width:980px;}
+.sticky-note{position:relative;display:flex;flex-direction:column;gap:7px;min-width:0;padding:20px 14px 14px;border-radius:5px 5px 18px 5px;box-shadow:0 9px 16px -9px rgba(38,54,80,.45);}
+.sticky-note::before{content:"";position:absolute;top:-9px;left:50%;width:78px;height:19px;transform:translateX(-50%) rotate(-3deg);background:rgba(255,255,255,.7);border:1px solid rgba(0,0,0,.07);}
+.sticky-note h2{margin:0 0 2px;font-size:1em;color:#1e2d3d;}
+.sticky-y{background:#fff3b0;}.sticky-b{background:#d3e9ff;}.sticky-g{background:#d8f2cb;}.sticky-p{background:#eddffb;}
+.sticky-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:1px 10px;align-items:center;width:100%;box-sizing:border-box;padding:8px 12px;text-align:left;font:inherit;color:#1e2d3d;text-decoration:none;background:rgba(255,255,255,.7);border:0;border-radius:9px;cursor:pointer;}
+.sticky-row:hover{background:#fff;}
+.sticky-row b{font-size:.86em;}
+.sticky-row small{grid-column:2;grid-row:1;font-size:.72em;color:#5d6678;text-align:right;}
+.sticky-row em{grid-column:1/-1;font-style:normal;font-size:.66em;color:#6d7468;}
+@media(max-width:920px){.sticky-board{grid-template-columns:1fr;}}
 
 /* Tool topbar (國別DB & 萬用查詢) */
 .tool-topbar{display:flex;align-items:center;gap:14px;padding:12px 20px;flex-shrink:0;flex-wrap:wrap;gap:10px;}
@@ -138,7 +149,7 @@ body{display:flex;background:#f0f4f8;}
 <div id="sidebar">
   <div class="logo">
     <div class="logo-title">🔧 料號管理中心</div>
-    <div class="logo-sub">v2.17.45 · 整合工具平台</div>
+    <div class="logo-sub">v2.17.46 · 整合工具平台</div>
   </div>
 
   <div class="nav-section">總覽</div>
@@ -168,11 +179,11 @@ body{display:flex;background:#f0f4f8;}
 
   <div class="nav-section">知識庫</div>
   <div class="nav-item" data-p="sop"><span class="nav-icon">📖</span>SOP 知識庫</div>
-  <div class="nav-item" data-p="testplan"><span class="nav-icon">📋</span>測試清單 v2.17.45</div>
+  <div class="nav-item" data-p="testplan"><span class="nav-icon">📋</span>測試清單 v2.17.46</div>
   <div class="nav-item" data-p="docs"><span class="nav-icon">📄</span>說明文件</div>
 
   <div class="sidebar-foot">
-    v2.17.45 · 2026-12-01<br>
+    v2.17.46 · 2026-12-07<br>
     🕒 出勤表填寫<br>
     維護：料號管理員
   </div>
@@ -185,25 +196,26 @@ body{display:flex;background:#f0f4f8;}
   <div id="topbar">
     <button id="hamburgerBtn" type="button" aria-label="開啟導航選單" onclick="toggleMobileSidebar()">☰</button>
     <div id="page-title">🏠 首頁總覽</div>
-    <div class="topbar-right">料號管理中心 v2.17.45</div>
+    <div class="topbar-right">料號管理中心 v2.17.46</div>
   </div>
   <div id="content">
 
     <!-- HOME -->
     <div id="page-home" class="page active">
       <div class="home-greeting">👋 歡迎使用料號管理中心</div>
-      <div class="home-sub">點選左側導航或下方卡片快速進入各工具</div>
+      <div class="home-sub">今天想做什麼？挑一張便利貼，或點左側導航</div>
 <!-- 版本公告 — 每次更新只需修改這裡 -->
       <div class="announce-box" id="version-announce">
         <div>
-          <span class="announce-ver">v2.17.45</span>
-          <span class="announce-date">2026-12-01</span>
+          <span class="announce-ver">v2.17.46</span>
+          <span class="announce-date">2026-12-07</span>
         </div>
         <div class="announce-title">📢 最新更新</div>
-        <ul class="announce-list"><li><span class="announce-fix">FIX</span> 受限制物料（EC）偵測到的專案按鈕：修正名稱互相包含時（例：Fighting tiny／Fighting tiny AMD）點不進去的問題，現在每個專案都能點選加入；同一專案不會重複加入。</li><li><span class="announce-fix">SAFE</span> 受限制物料報表檔名加上 150 字上限防護：超過時 EC 號碼自動改寫「如郵件所示」，仍太長則截短專案名稱並在預覽下方紅字提醒，避免檔名過長 Excel 打不開。</li></ul>
+        <ul class="announce-list"><li><span class="announce-fix">UX</span> 首頁工具卡片改成四張便利貼分類（查資料／做 BOM／處理 EC／行政與學習），工具功能不變。</li></ul>
         <details class="announce-history">
           <summary>查看歷史更新（保留完整紀錄）</summary>
         <!-- 歷史版本 -->
+<div><span class="announce-ver">v2.17.45</span><span class="announce-date">2026-12-01</span><ul class="announce-list"><li><span class="announce-fix">FIX</span> 受限制物料（EC）偵測到的專案按鈕：修正名稱互相包含時（例：Fighting tiny／Fighting tiny AMD）點不進去的問題，現在每個專案都能點選加入；同一專案不會重複加入。</li><li><span class="announce-fix">SAFE</span> 受限制物料報表檔名加上 150 字上限防護：超過時 EC 號碼自動改寫「如郵件所示」，仍太長則截短專案名稱並在預覽下方紅字提醒，避免檔名過長 Excel 打不開。</li></ul></div>
 <div><span class="announce-ver">v2.17.44</span><span class="announce-date">2026-12-01</span><ul class="announce-list"><li><span class="announce-fix">UX</span> 受限制物料（EC）報表下載檔名：EC 號碼 3 筆以上改寫「(如郵件所示)」，避免檔名過長被截掉專案名稱；1～2 筆照列 EC 號碼；專案名稱中的 \ / : * ? " &lt; &gt; | 自動換成底線。報表內容不變。</li></ul></div>
 <div><span class="announce-ver">v2.17.43</span><span class="announce-date">2026-11-24</span><ul class="announce-list"><li><span class="announce-fix">UX</span> PN 報表 5／6 下載檔名調整：單筆 EC 時檔名最前面加 EC 號碼（多筆不加），結尾改為「日期_時分」（例：0013318025_A_合併報表 (篩選 + 隱藏)_20261124_1633.xlsx），方便辨識與排序；報表內容不變。</li></ul></div>
 <div><span class="announce-ver">v2.17.42</span><span class="announce-date">2026-11-23</span><ul class="announce-list"><li><span class="announce-fix">UX</span> PN 報表 5／6 的「提醒」與錯誤訊息（PN Database 讀取失敗、Flatfile 缺欄位等）改為頁面內提示，不再跳出需手動按確定的視窗；報表內容與功能不變。</li></ul></div>
@@ -545,79 +557,33 @@ body{display:flex;background:#f0f4f8;}
         </details>
       </div>
       <!-- 版本公告 end -->
-      <div class="section-title">料號工具</div>
-      <div class="home-grid">
-        <div class="home-card" onclick="goPage('pn')">
-          <div class="card-head">🔍 PN V36.14</div>
-          <div class="card-desc">Cloud DB Pull/Push、料號查詢、手動新增、DownloadPart、MTMNumber、ODM BOM、EC SPB AVC PN 2026、EC CSV 合併、SPB/FactSheet 快篩、EC Tracking 待貼入報表。</div>
-          <div class="card-footer"><span class="card-tag cloud">☁️ 雲端同步</span><span class="card-go">開啟 →</span></div>
-        </div>
-      </div>
-      <div class="section-title">MTM 資料庫</div>
-      <div class="home-grid">
-        <div class="home-card green" onclick="goPage('mtm')">
-          <div class="card-head">🚀 MTM 國別查詢</div>
-          <div class="card-desc">輸入 MTM code 查詢 Region / CHI / MTM Family，支援文字輸入或 Excel 批次上傳，可複製或下載 Excel。</div>
-          <div class="card-footer"><span class="card-tag local">本地處理</span><span class="card-go">開啟 →</span></div>
-        </div>
-        <div class="home-card purple" onclick="goPage('countrydb')">
-          <div class="card-head">🛠️ 國別 DB 維護</div>
-          <div class="card-desc">管理 Code → CHI/Region 對應表。<b>Pull</b> 從 Google Sheet 載入，<b>Push</b> 儲存回雲端，新增/刪除/Excel 批次匯入。</div>
-          <div class="card-footer"><span class="card-tag cloud">☁️ 雲端同步</span><span class="card-go">開啟 →</span></div>
-        </div>
-        <div class="home-card orange" onclick="goPage('customdb')">
-          <div class="card-head">🔎 萬用專案查詢</div>
-          <div class="card-desc">上傳任意 Excel 作為查詢資料庫，多關鍵字查詢。<b>Pull</b> / <b>Push</b> 與 Google Sheet 同步，全團隊共用同一份 DB。</div>
-          <div class="card-footer"><span class="card-tag cloud">☁️ 雲端同步</span><span class="card-go">開啟 →</span></div>
-        </div>
-
-      </div>
-      <div class="section-title">EC / BOM 工具</div>
-      <div class="home-grid">
-        <div class="home-card red" onclick="goPage('ec')">
-          <div class="card-head">🚀 EC 受限制物料分析器 v2.1</div>
-          <div class="card-desc">上傳 EC .xlsx/.csv，自動產出 Summary / Combine EC / SPB Mapping / SPM MTM 四個工作表。支援 SBB 前綴直判、雲端 SPB Mapping 同步、自訂檔名輸出、CTO_ 批次料號自動建議 Project/PIC（約94%準確率，建議人工複核）。</div>
-          <div class="card-footer"><span class="card-tag cloud">☁️ 雲端同步</span><span class="card-go">開啟 →</span></div>
-        </div>
-        <div class="home-card gray" onclick="goPage('spb')">
-          <div class="card-head">🔀 SPB vs L10 v3.0</div>
-          <div class="card-desc">上傳 Excel，依 SPB prefix 分類成 MatchedPN / OtherPN 兩個工作表，保留原始欄位樣式。</div>
-          <div class="card-footer"><span class="card-tag local">本地處理</span><span class="card-go">開啟 →</span></div>
-        </div>
-        <div class="home-card teal" onclick="goPage('pim')">
-          <div class="card-head">🗂️ PIM 合併 v4.9</div>
-          <div class="card-desc">合併多個 BOM xlsx，自動插入 Super Parent Row，附 Reference Sheet 與 Safety Check 核對。</div>
-          <div class="card-footer"><span class="card-tag local">本地處理</span><span class="card-go">開啟 →</span></div>
-        </div>
-        <div class="home-card orange" onclick="goPage('bommtm')"><div class="card-head">🧩 BOM 排除與待貼入更新</div><div class="card-desc">預覽完整 MTM BOM 排除範圍，同步待貼入備註、待確認狀態與 Summary。檔案只在本機處理。</div><div class="card-footer"><span class="card-tag local">本地處理</span><span class="card-go">開啟 →</span></div></div>
-        <div class="home-card orange" onclick="goPage('bomcheck')">
-          <div class="card-head">🧪 BOM 轉檔與安檢</div>
-          <div class="card-desc">BOM 系統格式轉換、NEW／OLD 判定、品名與規格檢查、階層安檢及異常報告。保留原 Excel 格式。</div>
-          <div class="card-footer"><span class="card-tag local">本地處理</span><span class="card-go">開啟 →</span></div>
-        </div>
-        <div class="home-card orange" onclick="goPage('pnimport')">
-          <div class="card-head">📝 PN 申請匯入草稿</div>
-          <div class="card-desc">RD 料號／BOM 申請檢查、補預設值，產出公司 Bom Import 匯入草稿與異常報表。需向維護者索取存取碼。</div>
-          <div class="card-footer"><span class="card-tag local">本地處理</span><span class="card-go">開啟 →</span></div>
-        </div>
-        <div class="home-card teal" onclick="goPage('ctoedi')">
-          <div class="home-icon">📦</div><div class="home-title">CTO EDI 新專案維護</div>
-          <div class="home-desc">依流程完成 Mapping、品名規格、棧板設定與專案固定標籤，並管理 Google Drive 最新版本。</div>
-          <div class="home-tag">Checklist · 多筆 MTM · Drive 版本管理</div>
-        </div>
-        <div class="home-card sop" onclick="goPage('sop')">
-          <div class="card-head">📖 SOP 知識庫</div>
-          <div class="card-desc">12 篇 SOP 快速查詢，新人教學路徑 4 步驟，直連 Notion 知識庫。</div>
-          <div class="card-footer"><span class="card-tag local">Notion</span><span class="card-go">開啟 →</span></div>
-        </div>
-      </div>
-      <div class="section-title">行政工具</div>
-      <div class="home-grid">
-        <div class="home-card green" onclick="goPage('attendance')">
-          <div class="card-head">🕒 出勤表自動填寫</div>
-          <div class="card-desc">上傳每月出勤表，確認正常出勤、全天請假或時數假後產生 Excel。保留灰色、週末及異常確認規則。</div>
-          <div class="card-footer"><span class="card-tag local">本地處理</span><span class="card-go">開啟 →</span></div>
-        </div>
+      <div class="sticky-board">
+        <section class="sticky-note sticky-y">
+          <h2>🔍 我要查資料</h2>
+          <button type="button" class="sticky-row" onclick="goPage('pn')"><b>查料號</b><small>PN V36.14</small><em>雲端同步</em></button>
+          <button type="button" class="sticky-row" onclick="goPage('mtm')"><b>查 MTM 是哪一國</b><small>MTM 國別查詢</small><em>本地處理</em></button>
+          <button type="button" class="sticky-row" onclick="goPage('customdb')"><b>查專案與負責人</b><small>萬用專案查詢</small><em>雲端同步</em></button>
+          <button type="button" class="sticky-row" onclick="goPage('countrydb')"><b>維護國別對照表</b><small>國別 DB 維護</small><em>雲端同步</em></button>
+        </section>
+        <section class="sticky-note sticky-b">
+          <h2>🧩 我要做 BOM</h2>
+          <button type="button" class="sticky-row" onclick="goPage('bomcheck')"><b>轉檔並檢查</b><small>BOM 轉檔與安檢</small><em>本地處理</em></button>
+          <button type="button" class="sticky-row" onclick="goPage('pim')"><b>合併多個 BOM</b><small>PIM 合併 v4.9</small><em>本地處理</em></button>
+          <button type="button" class="sticky-row" onclick="goPage('pnimport')"><b>整理 RD 料號申請</b><small>PN 申請匯入草稿</small><em>需存取碼</em></button>
+          <button type="button" class="sticky-row" onclick="goPage('bommtm')"><b>排除不建的 MTM</b><small>BOM 排除與待貼入更新</small><em>本地處理</em></button>
+          <button type="button" class="sticky-row" onclick="goPage('ctoedi')"><b>設定新專案棧板</b><small>CTO EDI 新專案維護</small><em>Drive 版本管理</em></button>
+        </section>
+        <section class="sticky-note sticky-g">
+          <h2>📮 我要處理 EC</h2>
+          <button type="button" class="sticky-row" onclick="goPage('ec')"><b>分析受限制物料</b><small>EC 受限制物料分析器</small><em>雲端同步</em></button>
+          <button type="button" class="sticky-row" onclick="goPage('spb')"><b>比對 SPB 與 L10</b><small>SPB vs L10 v3.0</small><em>本地處理</em></button>
+          <a class="sticky-row" href="https://script.google.com/macros/s/AKfycbxrGKZiFd4EA0X_gTlzyrk2mUfD9Cjt63p1hAiObqND6aHgHqAjs7uCv6vk9Zc7w3Ja/exec" target="_blank" rel="noopener noreferrer" title="另開分頁；需以已授權的 Google 帳號登入"><b>找以前的 EC</b><small>歷年 EC 查詢</small><em>另開分頁</em></a>
+        </section>
+        <section class="sticky-note sticky-p">
+          <h2>🗂️ 行政與學習</h2>
+          <button type="button" class="sticky-row" onclick="goPage('attendance')"><b>填出勤表</b><small>出勤表自動填寫</small><em>本地處理</em></button>
+          <button type="button" class="sticky-row" onclick="goPage('sop')"><b>看 SOP、新人教學</b><small>SOP 知識庫</small><em>Notion</em></button>
+        </section>
       </div>
     </div>
 
@@ -1576,6 +1542,7 @@ function getDefaultPartNo() {
 
     <!-- 測試清單 -->
     <div id="page-testplan" class="page">
+<p>v2.17.46｜首頁工具卡片改成四張便利貼分類；點每一列應開啟對應工具。</p>
 <p>v2.17.45｜受限制物料專案按鈕：名稱互相包含時也能點選；檔名 150 字上限防護。</p>
 <p>v2.17.44｜受限制物料報表檔名：EC 3 筆以上改寫(如郵件所示)，確保專案名稱保留。</p>
 <p>v2.17.43｜PN 報表 5／6 下載檔名：單筆 EC 加 EC 號碼前綴、結尾為日期_時分；多筆不加前綴。</p>
@@ -1624,7 +1591,7 @@ var TITLES = {
   customdb:'🔎 萬用專案查詢  ☁️ Google Sheet → CustomDB',
   ec:'🚀 EC 受限制物料 v2.2', spb:'🔀 SPB vs L10 v3.0',
   bommtm:'🧩 BOM 排除與待貼入更新', pim:'🗂️ PIM 合併 v4.9', bomcheck:'🧪 BOM 轉檔與安檢', pnimport:'📝 PN 申請匯入草稿', ctoedi:'📦 CTO EDI 新專案維護', attendance:'🕒 出勤表自動填寫', sop:'📖 SOP 知識庫',
-  testplan:'📋 測試清單 v2.17.45',
+  testplan:'📋 測試清單 v2.17.46',
   docs:'📄 說明文件 v2.6'
 };
 
