@@ -24,7 +24,7 @@
  */
 
 const LINE_REPORT_PREFIX = /^[#＃]\s*回報\s*/;
-const LINE_CLOSE_PATTERN = /^[#＃]?\s*(F\d{3,})\s*(ok|好了|可以了|沒問題)/i;
+const LINE_CLOSE_PATTERN = /^[#＃]?\s*(F\d{3,})\s*(ok|好了|可以了|沒問題)(?:[\s,，]*(?:了|啦|喔|謝謝|感謝|thanks))*[\s!！。.~～👍🙏]*$/i;
 // 維護者（或 Claude）改處理狀態：「F006 已解決」「U004 已完成」；選項與 Sheet 下拉選單一致
 const LINE_STATUS_PATTERN = /^[#＃]?\s*([FU]\d{3,})\s*(新回饋|處理中|已解決|不處理|新需求|預覽完成|已完成)\s*$/i;
 const REPORT_STATUSES = { F: ['新回饋', '處理中', '已解決', '不處理'], U: ['新需求', '預覽完成', '已完成', '不處理'] };
@@ -177,6 +177,12 @@ function handleLineText_(event, groupId, userId, rawText) {
     }
   }
 
+  if (current && /^[#＃]\s*取消\s*$/.test(text)) {
+    CacheService.getScriptCache().remove(`LINE_PENDING_${groupId}_${userId}`);
+    lineReply_(event.replyToken, '好的，已停止接收；已經建立的編號會保留。');
+    return;
+  }
+
   if (/^[#＃]\s*資料更新日\s*$/.test(text)) {
     showPnMapUpdateDate_(event);
     return;
@@ -264,7 +270,7 @@ function handleLineText_(event, groupId, userId, rawText) {
 
   // 從 #回報 選單按了「回報問題／提出需求」：這句就是描述
   const waiting = getLinePending_(groupId, userId);
-  if (waiting && waiting.kind === 'awaitReport') {
+  if (waiting && waiting.kind === 'awaitReport' && !/^(?:[#＃]|[FU]\d{3,})/i.test(text)) {
     createLineReport_(event, groupId, userId, text, waiting.mode);
     return;
   }
@@ -394,7 +400,7 @@ function createLineReport_(event, groupId, userId, description, mode) {
 function handleLineImage_(event, groupId, userId) {
   // 只收「剛打完 #回報的同一個人」接著貼的圖，一般聊天的圖不碰
   const pending = getLinePending_(groupId, userId);
-  if (!pending) return;
+  if (!pending || /^cal/.test(pending.kind || '')) return;
   if (pending.kind === 'awaitReport') {
     lineReply_(event.replyToken, '請先用文字描述，建立編號後再貼截圖 🙏');
     return;
@@ -1105,7 +1111,9 @@ function parseCalendarSpec_(text, today) {
     }
   }
   spec.title = tokens.slice(index).join(' ');
-  if (spec.range && spec.range.end < spec.range.start) spec.error = '結束日期要晚於開始日期';
+  const clockLike = /^\d{1,2}[:：]\d{1,2}(?:[~～到至-]\d{1,2}(?:[:：]\d{1,2})?)?$/;
+  if (!spec.time && (clockLike.test(tokens[index] || '') || clockLike.test(tokens[tokens.length - 1] || ''))) spec.error = '時間看不懂（例如 14:00 或 14:00-18:00）';
+  else if (spec.range && spec.range.end < spec.range.start) spec.error = '結束日期要晚於開始日期';
   else if (spec.range && spec.range.end - spec.range.start + 1 > LINE_CAL_RANGE_MAX_DAYS) spec.error = `一筆行程最多 ${LINE_CAL_RANGE_MAX_DAYS} 天`;
   else if (spec.range && !isInCalendarWindow_(spec.range.start, spec.range.end, today)) spec.error = `日期只能在今天前 ${LINE_CAL_PAST_DAYS} 天到後 ${LINE_CAL_FUTURE_DAYS} 天內`;
   else if (spec.range && spec.time && spec.range.end !== spec.range.start) spec.error = '跨天行程請不要寫時間（會建成全天）';
@@ -1450,7 +1458,7 @@ function editCalendarEvent_(event, userId, rawId, rest) {
   const after = calendarEventView_(calEvent);
   const updated = { type: 'text', text: `已更新 ✏️\n原本：${describeCalendarEvent_(before)}\n現在：${describeCalendarEvent_(after)}` };
   if (!after.allDay && after.endDay === after.startDay) {
-    updated.text += '\n⏱ 時長不對？按下面的按鈕調整';
+    updated.text += `\n⏱ 時長不對？按下面的按鈕，或打「#改行程 ${id} ${formatCalendarClock_(after.startMinutes)}-18:00」`;
     updated.quickReply = calendarDurationQuickReply_(`cal=editdur&id=${id}`);
   }
   lineReplyMessages_(event.replyToken, [updated]);
@@ -1712,7 +1720,7 @@ function handleCalendarPostback_(event, groupId, userId, data, params) {
   const promptText = `${formatCalendarPick_(range, time)}\n要記什麼行程？直接回名稱（10 分鐘內有效）\n不新增請打「#取消」或「#小幫手」`;
   if (time) {
     // 轉盤只能選開始時間：附時長按鈕，沒按就是 1 小時
-    lineReplyMessages_(event.replyToken, [{ type: 'text', text: `${promptText}\n⏱ 不是 1 小時？先按下面的時長按鈕`, quickReply: calendarDurationQuickReply_('cal=dur') }]);
+    lineReplyMessages_(event.replyToken, [{ type: 'text', text: `${promptText}\n⏱ 不是 1 小時？先按時長按鈕，或打「#結束 18:00」`, quickReply: calendarDurationQuickReply_('cal=dur') }]);
     return;
   }
   lineReply_(event.replyToken, promptText);
