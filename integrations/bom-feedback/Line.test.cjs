@@ -1609,6 +1609,23 @@ test('typed add button works without a date picker, ignores chat, and cancel cle
   w.post([w.text('#回報 選擇:問題')]);w.post([w.text('#取消')]);assert(w.lastReply().includes('已取消這次回報'));
 });
 
+test('close needs a clear short reply; questions do not close', () => {
+  const w=createWorld(); const p=w.context;
+  const pattern=require('vm').runInContext('LINE_CLOSE_PATTERN', p);
+  for (const ok of ['F001 OK', 'F001 好了謝謝', '#F001 沒問題 👍']) assert(pattern.test(ok), 'should close: '+ok);
+  for (const no of ['F001 OK嗎？還沒修好', 'F001 好了嗎', 'F001 可以了但是第二頁還是錯']) assert(!pattern.test(no), 'must not close: '+no);
+});
+test('bad clock text is rejected instead of becoming the title', () => {
+  const w=createWorld();
+  for (const text of ['10/15 14:60 會議', '10/15 會議 25:00', '15:99']) assert(w.context.parseCalendarSpec_(text, 20720).error, 'no error: '+text);
+  assert(!w.context.parseCalendarSpec_('10/15 3 號產線會議', 20720).error);
+});
+test('cancel stops data file collection, and report wait does not swallow case commands', () => {
+  const w=createWorld();
+  w.post([w.text('#更新 PN_Project_Map')]);w.post([w.text('#取消')]);assert(w.lastReply().includes('已停止接收'));
+  w.post([w.text('#回報 選擇:問題')]);const before=w.calls.replies.length;w.post([w.text('#不存在的指令')]);assert(w.calls.replies.length===before);
+});
+
 let passed = 0;
 for (const item of tests) {
   try {
