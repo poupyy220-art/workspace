@@ -42,6 +42,11 @@ function createWorld() {
     };
   }
   const sheets = { 'BOM Feedback': makeSheet(4) };
+  // 通知佇列預設為「已初始化、允許投遞」；cutover 放在很久以前，測試新建的列都算新事件
+  sheets['LINE Notification Outbox'] = makeSheet(0);
+  sheets['LINE Notification Outbox'].getRange(1, 1, 2, 2).setValues([['Key', 'Notification state JSON'],
+    ['config-notification-v1', JSON.stringify({ key: 'config-notification-v1', type: 'config', schema: 1, cutoverAt: '2020-01-01T00:00:00.000Z', deliveryEnabled: true })]]);
+  let uuidSeq = 0;
   const sheet = sheets['BOM Feedback'];
   const rows = sheet.data;
   const setCell = sheet.setCell;
@@ -50,6 +55,7 @@ function createWorld() {
 
   const response = (code, body, blob) => ({
     getResponseCode: () => code,
+    getAllHeaders: () => ({}),
     getContentText: () => (typeof body === 'string' ? body : JSON.stringify(body)),
     getBlob: () => blob
   });
@@ -60,7 +66,7 @@ function createWorld() {
       base64Decode: (v) => Array.from(Buffer.from(v, 'base64')),
       formatDate: () => '20260923',
       computeDigest: (_a, text) => Array.from(require('crypto').createHash('sha256').update(text).digest()).map((b) => (b > 127 ? b - 256 : b)),
-      getUuid: () => 'uuid',
+      getUuid: () => `uuid-${++uuidSeq}`,
       newBlob: (bytes, type, name) => ({ bytes, type, name }),
       Charset: { UTF_8: 'UTF-8' },
       DigestAlgorithm: { SHA_256: 'SHA-256' }
@@ -68,7 +74,7 @@ function createWorld() {
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => properties[k] ?? null, setProperty: (k, v) => { properties[k] = v; } }) },
     CacheService: { getScriptCache: () => ({ get: (k) => cache[k] ?? null, put: (k, v, ttl) => { cache[k] = v; ttls[k] = ttl; }, remove: (k) => { delete cache[k]; } }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
-    SpreadsheetApp: { openById: () => ({ getSheetByName: (name) => sheets[name] || null, insertSheet: (name) => (sheets[name] = makeSheet(0)), getSheets: () => (sheets.__log ? [sheets.__log] : []) }) },
+    SpreadsheetApp: { flush() {}, openById: () => ({ getSheetByName: (name) => sheets[name] || null, insertSheet: (name) => (sheets[name] = makeSheet(0)), getSheets: () => (sheets.__log ? [sheets.__log] : []) }) },
     DriveApp: { getFolderById: () => ({ createFile(blob) { calls.files.push(blob.name); return { setDescription() {}, getUrl: () => `https://drive/${blob.name}`, setTrashed() {} }; } }) },
     MailApp: { sendEmail: (m) => calls.mails.push(m) },
     ContentService: { createTextOutput: (t) => ({ setMimeType: () => t }), MimeType: { JSON: 'json' } },
@@ -79,6 +85,7 @@ function createWorld() {
         if (url.includes('api-data.line.me/v2/bot/message/file')) return response(200, '', { getContentType: () => 'application/octet-stream', getBytes: () => xlsxBytes });
         if (url.includes('api-data.line.me/v2/bot/message/bad')) return response(200, '', { getContentType: () => 'application/octet-stream', getBytes: () => textBytes });
         if (url.includes('api-data.line.me')) return response(200, '', { getContentType: () => 'image/png', getBytes: () => pngBytes });
+        if (url.endsWith('/members/count')) return response(200, { count: 3 });
         if (url.endsWith('/message/quota')) return response(200, quota.limit === null ? { type: 'none' } : { type: 'limited', value: quota.limit });
         if (url.endsWith('/message/quota/consumption')) return response(200, { totalUsage: quota.used });
         if (url.includes('api.github.com')) calls.github.push(options.headers || {});
@@ -91,7 +98,8 @@ function createWorld() {
   vm.createContext(context);
   const code = fs.readFileSync(path.join(__dirname, 'Code.gs'), 'utf8');
   const line = fs.readFileSync(path.join(__dirname, 'Line.gs'), 'utf8');
-  vm.runInContext(`${code}\n${line}\nthis.api={doPost,processLineOutbox,detectLineTool_,extractLineReply_,sendDailySummary_:typeof sendDailySummary_==='function'?sendDailySummary_:undefined,sendDailySummaryNow:typeof sendDailySummaryNow==='function'?sendDailySummaryNow:undefined,sendFixedReminders_:typeof sendFixedReminders_==='function'?sendFixedReminders_:undefined,setupLineCalendar:typeof setupLineCalendar==='function'?setupLineCalendar:undefined,parseCalendarSpec_:typeof parseCalendarSpec_==='function'?parseCalendarSpec_:undefined};`, context, { filename: 'Line.gs' });
+  const queue = fs.readFileSync(path.join(__dirname, 'NotificationQueue.gs'), 'utf8');
+  vm.runInContext(`${code}\n${line}\n${queue}\nthis.api={nqFlush_,nqInitialize_,doPost,processLineOutbox,detectLineTool_,extractLineReply_,sendDailySummary_:typeof sendDailySummary_==='function'?sendDailySummary_:undefined,sendDailySummaryNow:typeof sendDailySummaryNow==='function'?sendDailySummaryNow:undefined,sendFixedReminders_:typeof sendFixedReminders_==='function'?sendFixedReminders_:undefined,setupLineCalendar:typeof setupLineCalendar==='function'?setupLineCalendar:undefined,parseCalendarSpec_:typeof parseCalendarSpec_==='function'?parseCalendarSpec_:undefined};`, context, { filename: 'Line.gs' });
 
   let tokenSeq = 0;
   const post = (events, key = KEY) => context.api.doPost({
@@ -106,7 +114,21 @@ function createWorld() {
   const row = (n) => rows[n] || [];
   const dataRow = (n) => (sheets['Data Requests'] ? sheets['Data Requests'].data[n] || [] : []);
 
-  return { ttls, api: context.api, post, text, image, file, calls, rows, row, dataRow, sheets, properties, lastReply, setPulls: (p) => { pulls = p; }, setCommits: (c) => { commits = c; }, quota, setCell, context, clearCache: () => Object.keys(cache).forEach((k) => delete cache[k]) };
+  // 一般通知只在週五 17 點（台北）合併發送；weeks 用來取得下一個週五
+  const digest = (weeks = 0) => {
+    const d = new Date();
+    d.setUTCDate(d.getUTCDate() + ((5 - d.getUTCDay() + 7) % 7) + 7 * weeks);
+    d.setUTCHours(9, 30, 0, 0);
+    digestOpen = true;
+    try { context.api.nqFlush_(d, false); } finally { digestOpen = false; }
+  };
+  // 讓測試不受「今天剛好是週五 17 點」影響：只有 digest() 會放行彙整
+  const realDigestTime = context.nqDigestTime_;
+  let digestOpen = false;
+  context.nqDigestTime_ = (now) => digestOpen && realDigestTime(now);
+  const queued = () => Object.values(sheets['LINE Notification Outbox'].data).slice(1).map((r) => JSON.parse(r[1])).filter((r) => r.type === 'event');
+
+  return { realDigestTime, digest, queued, ttls, api: context.api, post, text, image, file, calls, rows, row, dataRow, sheets, properties, lastReply, setPulls: (p) => { pulls = p; }, setCommits: (c) => { commits = c; }, quota, setCell, context, clearCache: () => Object.keys(cache).forEach((k) => delete cache[k]) };
 }
 
 const tests = [];
@@ -184,12 +206,15 @@ test('merged PR sends the fix notice, then colleague OK closes the report', () =
   const old = new Date(Date.now() - 10 * 60 * 1000).toISOString();
   w.setPulls([{ number: 42, title: 'fix: 簡體品名轉換漏字 [F001]', merged_at: old, body: 'x\n<!-- line-reply -->原因是簡體品名轉換漏字，網站已更新到 v2.16.3，請重新整理再試一次。<!-- /line-reply -->' }]);
   w.api.processLineOutbox();
+  assert(w.calls.pushes.length === 0 && w.row(5)[15] === '修好待摘要', 'Fix notice must wait in the queue');
+  w.digest();
   const push = w.calls.pushes.at(-1);
   assert(push && push.to === GROUP, 'Fix notice not pushed to group');
   assert(push.messages[0].text.includes('簡體品名轉換漏字') && push.messages[0].text.includes('F001 OK'), 'Push text wrong');
   assert(w.row(5)[6] === '處理中' && w.row(5)[15] === '修好已通知', 'Row status not updated');
 
   w.api.processLineOutbox();
+  w.digest(1);
   assert(w.calls.pushes.length === 1, 'Must not push twice');
 
   w.post([w.text('F001 ok 謝謝')]);
@@ -211,8 +236,10 @@ test('manually approved reply is pushed without asking for OK', () => {
   w.setCell(5, 15, '請按「Excel 批次上傳」，第一欄放 MTM code。');
   w.setCell(5, 16, '核准發送');
   w.api.processLineOutbox();
+  assert(w.calls.pushes.length === 0 && w.row(5)[15] === '待摘要', 'Approved reply must wait in the queue');
+  w.digest();
   const text = w.calls.pushes.at(-1).messages[0].text;
-  assert(text.startsWith('F001：請按') && !text.includes('OK'), `Unexpected push ${text}`);
+  assert(text.includes('・F001：請按') && !text.includes('OK'), `Unexpected push ${text}`);
   assert(w.row(5)[15] === '已發送' && w.row(5)[6] === '新回饋', 'Only reply status should change');
 });
 
@@ -274,8 +301,10 @@ test('unknown update type is recorded as 待確認 and approved data replies are
   w.sheets['Data Requests'].setCell(5, 9, '已請維護人員處理');
   w.sheets['Data Requests'].setCell(5, 10, '核准發送');
   w.api.processLineOutbox();
+  assert(w.calls.pushes.length === 0 && w.dataRow(5)[9] === '待摘要', 'Data reply must wait in the queue');
+  w.digest();
   const push = w.calls.pushes.at(-1);
-  assert(push && push.messages[0].text === 'U001：已請維護人員處理', `Push wrong: ${push && push.messages[0].text}`);
+  assert(push && push.messages[0].text.includes('・U001：已請維護人員處理'), `Push wrong: ${push && push.messages[0].text}`);
   assert(w.dataRow(5)[9] === '已發送', 'Data reply status not updated');
 });
 
@@ -304,17 +333,20 @@ test('Claude reply entry: wrong key or unknown id does nothing', () => {
   assert(w.calls.pushes.length === pushesBefore, 'Nothing must be pushed');
 });
 
-test('Claude reply entry: pushes to the row group, records the reply, and never double-sends', () => {
+test('Claude reply entry: queues for the row group, records the reply, and never double-sends', () => {
   const w = createWorld();
   w.properties.CLAUDE_REPLY_KEY = 'claude-key';
   w.post([w.text('#更新 PN_Project_Map 多檔測試')]);
   const call = (text) => JSON.parse(w.api.doPost({ parameter: {}, postData: { type: 'text/plain', contents: JSON.stringify({ events: [], claudeReply: { key: 'claude-key', id: 'u001', text } }) } }));
   const first = call('多檔測試完成，不需要更新 👍');
-  assert(first.ok && first.sent, `First call should send: ${JSON.stringify(first)}`);
+  assert(first.ok && first.queued && !first.sent, `First call should queue: ${JSON.stringify(first)}`);
+  assert(w.calls.pushes.length === 0 && w.dataRow(5)[9] === '待摘要' && !w.dataRow(5)[10], 'No send time before delivery');
+  w.digest();
   const push = w.calls.pushes.at(-1);
-  assert(push.to === GROUP && push.messages[0].text === 'U001：多檔測試完成，不需要更新 👍', `Push wrong: ${JSON.stringify(push)}`);
+  assert(push.to === GROUP && push.messages[0].text.includes('・U001：多檔測試完成，不需要更新 👍'), `Push wrong: ${JSON.stringify(push)}`);
   assert(w.dataRow(5)[8] === '多檔測試完成，不需要更新 👍' && w.dataRow(5)[9] === '已發送' && w.dataRow(5)[10], 'Row not recorded');
   const again = call('多檔測試完成，不需要更新 👍');
+  w.digest(1);
   assert(again.duplicate && w.calls.pushes.length === 1, 'Same text must not be sent twice');
 });
 
@@ -323,21 +355,25 @@ test('Claude reply entry: fixed notice on F rows asks for OK and enables closing
   w.properties.CLAUDE_REPLY_KEY = 'claude-key';
   w.post([w.text('#回報 BOM 轉檔錯誤')]);
   const result = JSON.parse(w.api.doPost({ parameter: {}, postData: { type: 'text/plain', contents: JSON.stringify({ events: [], claudeReply: { key: 'claude-key', id: 'F001', text: '已修好', fixed: true } }) } }));
-  assert(result.sent && w.calls.pushes.at(-1).messages[0].text.includes('F001 OK'), 'Fixed notice should ask for OK');
+  w.digest();
+  assert(result.queued && w.calls.pushes.at(-1).messages[0].text.includes('F001 OK'), 'Fixed notice should ask for OK');
   assert(w.row(5)[15] === '修好已通知', 'Reply status should allow closing');
   w.post([w.text('F001 OK')]);
   assert(w.row(5)[6] === '已解決', 'OK should close after Claude fixed notice');
 });
 
-test('Claude reply entry: sends a Flex card with stats and link when card data is given', () => {
+test('Claude reply entry: keeps the Flex card for 查 queries; the pushed digest is text only', () => {
   const w = createWorld();
   w.properties.CLAUDE_REPLY_KEY = 'claude-key';
   w.post([w.text('#更新 PN_Project_Map Yoga mini')]);
   const card = { project: 'Yoga mini', added: ['SBB1', 'SBB2', 'SBB3', 'SBB4', 'SBB5', 'SBB6', 'SBB7'], tagged: 50, unchanged: 184, rowsBefore: 4571, rowsAfter: 4617, link: 'https://docs.google.com/spreadsheets/d/x/edit', date: '2026/09/24' };
   const result = JSON.parse(w.api.doPost({ parameter: {}, postData: { type: 'text/plain', contents: JSON.stringify({ events: [], claudeReply: { key: 'claude-key', id: 'U001', text: 'Yoga mini 已更新', card } }) } }));
-  assert(result.sent, 'Card should be sent');
-  const message = w.calls.pushes.at(-1).messages[0];
-  assert(message.type === 'flex' && message.altText.startsWith('U001：Yoga mini 已更新'), `Expected flex message: ${JSON.stringify(message).slice(0, 120)}`);
+  assert(result.queued, 'Card reply should queue');
+  w.digest();
+  assert(w.calls.pushes.at(-1).messages[0].type === 'text', 'Digest must be plain text');
+  w.post([w.text('查 U001')]);
+  const message = w.calls.replies.at(-1).messages[0];
+  assert(message.type === 'flex' && message.altText === 'U001｜新需求｜Yoga mini 已更新', `Expected flex message: ${JSON.stringify(message).slice(0, 120)}`);
   const json = JSON.stringify(message.contents);
   assert(json.includes('Yoga mini 更新完成') && json.includes('"7"') && json.includes('"50"') && json.includes('"184"'), 'Card stats missing');
   assert(json.includes('…等 7 筆') && json.includes('查看完整清單') && json.includes('4571 → 4617'), 'Card preview/link/footer missing');
@@ -497,7 +533,7 @@ test('supplements for U rows, unknown ids, and F00x OK keep their own behaviour'
   assert(w.lastReply().includes('還在處理中'), 'F00x OK must still go to the close flow');
 });
 
-test('site update: first run only remembers, later versions are pushed once after 5 minutes', () => {
+test('site update: first run only remembers, later versions are queued and pushed once after 5 minutes', () => {
   const w = createWorld();
   const at = (minutes) => new Date(Date.now() - minutes * 60 * 1000).toISOString();
   const commit = (sha, message, minutes) => ({ sha, commit: { message, committer: { date: at(minutes) } } });
@@ -507,20 +543,24 @@ test('site update: first run only remembers, later versions are pushed once afte
 
   w.setCommits([commit('c3', 'feat: 剛推還在部署 (v2.16.7)', 1), commit('b2', 'fix: BOM 轉檔按鈕不再誤顯示完成 (v2.16.5)\n\nbody', 10), commit('a1', 'fix: 舊版本 (v2.16.4)', 60)]);
   w.api.processLineOutbox();
+  w.digest();
   const push = w.calls.pushes.at(-1);
   assert(push && push.to === GROUP, 'Site update should go to the allowed group');
   const text = push.messages[0].text;
-  assert(text.startsWith('🆕 料號管理中心已更新到 v2.16.5') && text.includes('・v2.16.5 BOM 轉檔按鈕不再誤顯示完成') && !text.includes('v2.16.7') && !text.includes('body'), `Text wrong: ${text}`);
+  assert(text.includes('🆕 料號管理中心已更新到 v2.16.5') && text.includes('・v2.16.5 BOM 轉檔按鈕不再誤顯示完成') && !text.includes('v2.16.7') && !text.includes('body'), `Text wrong: ${text}`);
   assert(text.includes('https://poupyy220-art.github.io/workspace/'), 'Site link missing');
 
   w.api.processLineOutbox();
+  w.digest(1);
   assert(w.calls.pushes.length === 1, 'Same version must not be pushed twice');
 
   w.setCommits([commit('d4', 'chore: 文件調整', 10), commit('c3', 'feat: 剛推還在部署 (v2.16.7)', 10), commit('b2', 'fix: x (v2.16.5)', 20)]);
   w.api.processLineOutbox();
+  w.digest(2);
   assert(w.calls.pushes.length === 2 && w.calls.pushes.at(-1).messages[0].text.includes('v2.16.7') && !w.calls.pushes.at(-1).messages[0].text.includes('文件調整'), 'Only versioned commits are announced');
   w.setCommits([commit('e5', 'docs: 沒有版本號', 10), commit('d4', 'chore: 文件調整', 20)]);
   w.api.processLineOutbox();
+  w.digest(3);
   assert(w.calls.pushes.length === 2, 'Commits without a version stay silent');
 });
 
@@ -596,52 +636,14 @@ test('line-reply extraction and tool ordering', () => {
   assert(w.api.detectLineTool_('今天天氣很好') === '', 'Unrelated text must not match');
 });
 
-test('daily summary: after 18:00 Taipei pushes open items once per day per group', () => {
+test('normal notices are digested only on Friday 17:00 Taipei; the old daily summary no longer pushes', () => {
   const w = createWorld();
-  assert(typeof w.api.sendDailySummary_ === 'function', 'sendDailySummary_ missing');
-  w.properties.LINE_GROUP_IDS = GROUP + ',' + OTHER_GROUP;
-  let clock = { date: '2026-10-01', hour: '17' };
-  w.context.Utilities.formatDate = (_d, _tz, fmt) => (fmt === 'H' ? clock.hour : fmt === 'MM/dd' ? '10/01' : clock.date);
-  const fb = w.sheets['BOM Feedback'];
-  const put = (sheet, r, values) => values.forEach((v, i) => sheet.setCell(r, i + 1, v));
-  put(fb, 5, ['範例（啟用前刪除）', '', '', '', '範例', '僅示範', '新回饋']);
-  put(fb, 6, ['F001', '', '', 'LINE 回報', '工具：PIM 合併', '少一列', '新回饋', '', '', '', 'LINE', '', 0, GROUP]);
-  put(fb, 7, ['F002', '', '', 'LINE 回報', '工具：BOM 轉檔與安檢', '品名亂碼', '新回饋', '', '', '', 'LINE', '', 0, GROUP, '想確認一下', '已發送']);
-  put(fb, 8, ['F003', '', '', 'LINE 回報', '工具：CTO EDI 新專案維護', '接續', '處理中', '', '', '', 'LINE', '', 0, GROUP, '已修好', '修好已通知']);
-  put(fb, 9, ['F004', '', '', 'LINE 回報', '工具：PN 工具', '已好', '已解決', '', '', '', 'LINE', '', 0, GROUP]);
-  put(fb, 10, ['F005', '', '', 'LINE 回報', '工具：PN 工具', '別群組', '新回饋', '', '', '', 'LINE', '', 0, OTHER_GROUP]);
-  put(fb, 11, ['F006', '', '', 'LINE 回報', '工具：PN 工具', '未授權群組', '新回饋', '', '', '', 'LINE', '', 0, 'Cunknown']);
-  w.sheets['Data Requests'] = (function () { const s = w.context.SpreadsheetApp.openById().insertSheet('Data Requests'); return s; })();
-  put(w.sheets['Data Requests'], 5, ['U001', '', 'PN_Project_Map', 'x', '', 1, '預覽完成', GROUP]);
-  put(w.sheets['Data Requests'], 6, ['U002', '', 'PN_Project_Map', 'x', '', 1, '已完成', GROUP]);
-
-  w.api.sendDailySummary_(new Date());
-  assert(w.calls.pushes.length === 0, 'Must not push before 18:00');
-
-  clock.hour = '18';
-  w.api.sendDailySummary_(new Date());
-  const toWork = w.calls.pushes.filter((p) => p.to === GROUP);
-  const toOther = w.calls.pushes.filter((p) => p.to === OTHER_GROUP);
-  assert(toWork.length === 1 && toOther.length === 1 && w.calls.pushes.length === 2, 'One push per group with open items: ' + JSON.stringify(w.calls.pushes.map((p) => p.to)));
-  const text = toWork[0].messages[0].text;
-  assert(text.includes('10/01') && text.includes('F001') && text.includes('F002') && text.includes('F003') && text.includes('U001'), 'Open items missing: ' + text);
-  assert(!text.includes('F004') && !text.includes('U002') && !text.includes('F005') && !text.includes('範例'), 'Closed, other-group or sample rows leaked: ' + text);
-  assert(text.includes('PIM 合併') && text.includes('F003 OK') && text.includes('待維護者確認'), 'Status wording wrong: ' + text);
-  assert(!toOther[0].messages[0].text.includes('F001') && toOther[0].messages[0].text.includes('F005'), 'Groups must only see their own items');
-
-  w.api.sendDailySummary_(new Date());
-  assert(w.calls.pushes.length === 2, 'Must send only once per day');
-  clock = { date: '2026-10-02', hour: '19' };
-  w.api.sendDailySummary_(new Date());
-  assert(w.calls.pushes.length === 4, 'Next day should send again');
-});
-
-test('daily summary: nothing open means no push', () => {
-  const w = createWorld();
-  w.context.Utilities.formatDate = (_d, _tz, fmt) => (fmt === 'H' ? '18' : fmt === 'MM/dd' ? '10/01' : '2026-10-01');
-  w.sheets['BOM Feedback'].setCell(5, 1, 'F001'); w.sheets['BOM Feedback'].setCell(5, 7, '已解決'); w.sheets['BOM Feedback'].setCell(5, 14, GROUP);
-  w.api.sendDailySummary_(new Date());
-  assert(w.calls.pushes.length === 0, 'No open items must stay silent');
+  assert(w.realDigestTime(new Date('2026-12-11T17:30:00+08:00')), 'Friday 17:00 must digest');
+  assert(!w.realDigestTime(new Date('2026-12-11T18:00:00+08:00')) && !w.realDigestTime(new Date('2026-12-10T17:30:00+08:00')), 'Other times must not digest');
+  w.post([w.text('#回報 PIM 合併少一列')]);
+  w.api.sendDailySummaryNow();
+  w.api.sendDailySummary_(new Date('2026-12-11T10:00:00+08:00'));
+  assert(w.calls.pushes.length === 0, 'No open-items summary and no early send');
 });
 
 test('GitHub calls send the token only when GITHUB_TOKEN is set', () => {
@@ -653,20 +655,7 @@ test('GitHub calls send the token only when GITHUB_TOKEN is set', () => {
   const withToken = w.calls.github.slice(2);
   assert(withToken.length === 2 && withToken.every((h) => h.Authorization === 'Bearer ghp-test' && h.Accept === 'application/vnd.github+json'), 'Token must be sent to both GitHub calls: ' + JSON.stringify(withToken));
 });
-test('sendDailySummaryNow sends before 18:00 and the 18:00 run does not repeat it', () => {
-  const w = createWorld();
-  assert(typeof w.api.sendDailySummaryNow === 'function', 'sendDailySummaryNow missing');
-  let hour = '10';
-  w.context.Utilities.formatDate = (_d, _tz, fmt) => (fmt === 'H' ? hour : fmt === 'MM/dd' ? '10/01' : '2026-10-01');
-  const fb = w.sheets['BOM Feedback'];
-  ['F001', '', '', 'LINE 回報', '工具：PIM 合併', 'x', '新回饋', '', '', '', 'LINE', '', 0, GROUP].forEach((v, i) => fb.setCell(5, i + 1, v));
-  w.api.sendDailySummaryNow();
-  assert(w.calls.pushes.length === 1 && w.calls.pushes[0].messages[0].text.includes('F001'), 'Manual send must push now');
-  hour = '18';
-  w.api.sendDailySummary_(new Date());
-  assert(w.calls.pushes.length === 1, 'Scheduled run must not repeat after manual send');
-});
-test('Claude status entry writes 判定專案 for U rows, and the daily summary shows it', () => {
+test('Claude status entry writes 判定專案 for U rows, and the open-items list shows it', () => {
   const w = createWorld();
   w.properties.CLAUDE_REPLY_KEY = 'claude-key';
   w.post([w.text('#更新 PN_Project_Map')]);
@@ -679,9 +668,7 @@ test('Claude status entry writes 判定專案 for U rows, and the daily summary 
   const f = call({ id: 'F001', status: '處理中', project: 'ignored' });
   assert(!f.ok || f.project === undefined, 'F rows must not take a project');
 
-  w.context.Utilities.formatDate = (_d, _tz, fmt) => (fmt === 'H' ? '18' : fmt === 'MM/dd' ? '10/01' : '2026-10-01');
-  w.api.sendDailySummary_(new Date());
-  const text = w.calls.pushes.at(-1).messages[0].text;
+  const text = w.context.collectOpenItems_()[GROUP].map((item) => item.line).join(String.fromCharCode(10));
   assert(text.includes('U001｜Demo Project X') && text.includes('待維護者確認寫入'), `Summary must show project: ${text}`);
 });
 
@@ -706,12 +693,12 @@ test('Claude update-log entry appends U rows once, rejects bad key/rows, and nee
   assert(w.calls.pushes.length === 0, 'Log entry must not push to LINE');
 });
 
-test('fixed reminder: after 3 full workdays without OK, reminds once in working hours with context', () => {
+test('fixed reminder: after 3 full workdays without OK, queues one reminder in working hours with context', () => {
   const w = createWorld();
   assert(typeof w.api.sendFixedReminders_ === 'function', 'sendFixedReminders_ missing');
   const fb = w.sheets['BOM Feedback'];
   const put = (r, values) => values.forEach((v, i) => fb.setCell(r, i + 1, v));
-  const taipei = (iso) => new Date(`${iso}+08:00`);
+  const taipei = (iso) => new (vm.runInContext('Date', w.context))(`${iso}+08:00`);
   // 週二回報、週三 13:00 修好通知 → 週四、週五、週一滿 3 個工作天 → 週二 09:00 後才提醒
   put(5, ['F001', taipei('2026-09-30T10:00:00'), '', 'LINE 回報', '工具：PN 工具', '同事原文不可出現', '處理中', '', '', '', 'LINE', '', 0, GROUP,
     '已加上搜尋筆數顯示，網站已更新到 v2.16.17。\n（PR #39）', '修好已通知', taipei('2026-10-01T13:00:00'), '', '', '快速搜尋看不出幾筆、結果區太小']);
@@ -719,6 +706,8 @@ test('fixed reminder: after 3 full workdays without OK, reminds once in working 
   put(7, ['F003', taipei('2026-09-20T10:00:00'), '', 'LINE 回報', '工具：PN 工具', '原文', '處理中', '', '', '', 'LINE', '', 0, 'Cunknown', '修好', '修好已通知', taipei('2026-09-21T10:00:00')]);
   put(8, ['F004', taipei('2026-09-20T10:00:00'), '', 'LINE 回報', '工具：PN 工具', '原文', '處理中', '', '', '', 'LINE', '', 0, GROUP, '想確認一下', '已發送', taipei('2026-09-21T10:00:00')]);
 
+  // 回覆帶 PR 編號時，佇列需要合併時間才放行（正式流程由 collectMergedPullRequests_ 記下）
+  w.context.nqRememberMerge_('F001', w.row(5)[14].trim(), '2026-10-01T05:00:00.000Z');
   w.api.sendFixedReminders_(taipei('2026-10-06T10:00:00'));
   assert(w.calls.pushes.length === 0, 'Monday is only 2 full workdays: must wait');
   w.api.sendFixedReminders_(taipei('2026-10-04T10:00:00'));
@@ -727,36 +716,42 @@ test('fixed reminder: after 3 full workdays without OK, reminds once in working 
   assert(w.calls.pushes.length === 0, 'Before 09:00: must not push');
 
   w.api.sendFixedReminders_(taipei('2026-10-07T09:10:00'));
+  assert(w.calls.pushes.length === 0 && w.queued().length === 1 && !w.row(5)[20], 'Reminder is queued, not recorded yet');
+  const text = w.queued()[0].text;
+  w.digest();
   assert(w.calls.pushes.length === 1 && w.calls.pushes[0].to === GROUP, 'Exactly one reminder to the report group: ' + JSON.stringify(w.calls.pushes.map((p) => p.to)));
-  const text = w.calls.pushes[0].messages[0].text;
   assert(text.includes('F001 提醒') && text.includes('09/30 回報：快速搜尋看不出幾筆、結果區太小'), 'Must say what was reported and when: ' + text);
   assert(text.includes('10/01 已修好：已加上搜尋筆數顯示') && !text.includes('PR #39'), 'Must say what was fixed, without PR number: ' + text);
   assert(text.includes('「F001 OK」') && text.includes('最後一次提醒') && !text.includes('同事原文'), 'Must ask for OK, mark last reminder, never quote original: ' + text);
   assert(w.row(5)[20] && typeof w.row(5)[20].getTime === 'function' && w.row(5)[6] === '處理中', 'Reminder time recorded; status unchanged');
 
   w.api.sendFixedReminders_(taipei('2026-10-08T10:00:00'));
+  w.digest(1);
   assert(w.calls.pushes.length === 1, 'Only one reminder ever');
   w.post([w.text('F001 OK')]);
   assert(w.row(5)[6] === '已解決' && w.lastReply().includes('已結案'), 'OK after reminder still closes');
 });
 
-test('fixed reminder: without a summary falls back to the tool name; failed push retries later', () => {
+test('fixed reminder: without a summary falls back to the tool name; failed push keeps the same batch for retry', () => {
   const w = createWorld();
   const fb = w.sheets['BOM Feedback'];
-  const taipei = (iso) => new Date(`${iso}+08:00`);
+  const taipei = (iso) => new (vm.runInContext('Date', w.context))(`${iso}+08:00`);
   ['F001', taipei('2026-09-28T10:00:00'), '', 'LINE 回報', '工具：CTO EDI 新專案維護', '原文', '處理中', '', '', '', 'LINE', '', 0, GROUP, '已修好。', '修好已通知', taipei('2026-09-29T10:00:00')]
     .forEach((v, i) => fb.setCell(5, i + 1, v));
+  w.api.sendFixedReminders_(taipei('2026-10-05T10:00:00'));
+  const queued = w.queued()[0].text;
+  assert(queued.includes('09/28 回報：CTO EDI 新專案維護 的問題') && queued.includes('09/29 已修好：已修好。'), 'Fallback wording wrong: ' + queued);
   const fetch = w.context.UrlFetchApp.fetch;
-  w.context.UrlFetchApp.fetch = (url, options) => { if (url.includes('/message/push')) throw new Error('LINE down'); return fetch(url, options); };
-  try { w.api.sendFixedReminders_(taipei('2026-10-05T10:00:00')); } catch (e) { /* linePush_ 失敗 */ }
+  const keys = [];
+  w.context.UrlFetchApp.fetch = (url, options) => { if (url.includes('/message/push')) { keys.push(options.headers['X-Line-Retry-Key']); throw new Error('LINE down'); } return fetch(url, options); };
+  w.digest();
   assert(!w.row(5)[20], 'Failed push must not record reminder time');
-  w.context.UrlFetchApp.fetch = fetch;
-  w.api.sendFixedReminders_(taipei('2026-10-05T10:20:00'));
-  const text = (w.calls.pushes.at(-1) || { messages: [{ text: '' }] }).messages[0].text;
-  assert(text.includes('09/28 回報：CTO EDI 新專案維護 的問題') && text.includes('09/29 已修好：已修好。'), 'Fallback wording wrong: ' + text);
+  w.context.UrlFetchApp.fetch = (url, options) => { if (url.includes('/message/push')) keys.push(options.headers['X-Line-Retry-Key']); return fetch(url, options); };
+  w.digest();
+  assert(w.calls.pushes.length === 1 && keys.length === 2 && keys[0] === keys[1] && w.row(5)[20], 'Retry must reuse the key and record the time');
 });
 
-test('Claude status entry writes 問題摘要 for F rows only, and the daily summary shows it', () => {
+test('Claude status entry writes 問題摘要 for F rows only, and the open-items list shows it', () => {
   const w = createWorld();
   w.properties.CLAUDE_REPLY_KEY = 'claude-key';
   w.post([w.text('#回報 PN 工具搜尋看不出筆數')]);
@@ -768,10 +763,59 @@ test('Claude status entry writes 問題摘要 for F rows only, and the daily sum
   const u = call({ id: 'U001', status: '預覽完成', summary: 'ignored' });
   assert(u.ok && u.summary === undefined && !w.dataRow(5)[19], 'U rows must not take a summary');
 
-  w.context.Utilities.formatDate = (_d, _tz, fmt) => (fmt === 'H' ? '18' : fmt === 'MM/dd' ? '10/01' : '2026-10-01');
-  w.api.sendDailySummary_(new Date());
-  const text = w.calls.pushes.at(-1).messages[0].text;
+  const text = w.context.collectOpenItems_()[GROUP].map((item) => item.line).join(String.fromCharCode(10));
   assert(text.includes('F001｜PN 工具\n　快速搜尋看不出幾筆 結果區太小\n　維護者處理中'), `Summary must show 問題摘要: ${text}`);
+});
+
+test('pending notices ride along with the next reply and are marked sent only when it succeeds', () => {
+  const w = createWorld();
+  w.properties.CLAUDE_REPLY_KEY = 'claude-key';
+  w.post([w.text('#更新 PN_Project_Map 測試')]);
+  w.api.doPost({ parameter: {}, postData: { type: 'text/plain', contents: JSON.stringify({ events: [], claudeReply: { key: 'claude-key', id: 'U001', text: '已處理' } }) } });
+  const fetch = w.context.UrlFetchApp.fetch;
+  w.context.UrlFetchApp.fetch = (url, options) => { if (url.includes('/message/reply')) return { getResponseCode: () => 500, getContentText: () => '' }; return fetch(url, options); };
+  w.post([w.text('#狀況')]);
+  assert(w.dataRow(5)[9] === '待摘要', 'Failed reply must keep the notice pending');
+  w.context.UrlFetchApp.fetch = fetch;
+  w.post([w.text('#狀況')]);
+  const extra = w.calls.replies.at(-1).messages.at(-1);
+  assert(extra.text.includes('・U001：已處理') && w.dataRow(5)[9] === '已發送' && w.calls.pushes.length === 0, 'Notice should ride along without a push');
+  w.digest();
+  assert(w.calls.pushes.length === 0, 'Delivered notice must not be pushed again');
+});
+
+test('queue holds events without a cutover, from before the cutover, and direct push is disabled', () => {
+  const w = createWorld();
+  const origin = { source: 'row_created', times: [new Date().toISOString()] };
+  assert(w.context.nqEnqueue_(GROUP, 'a', 'x', 'normal', null, { source: 'row_created', times: ['2019-01-01T00:00:00.000Z'] }).holdReason === 'source_before_cutover', 'Old source must be held');
+  delete w.sheets['LINE Notification Outbox'];
+  assert(w.context.nqEnqueue_(GROUP, 'b', 'x', 'normal', null, origin).holdReason === 'cutover_not_initialized', 'Uninitialised queue must hold');
+  w.digest();
+  assert(w.calls.pushes.length === 0, 'Held events must not be pushed');
+  let threw = false;
+  try { w.context.linePush_(GROUP, 'x'); } catch (e) { threw = true; }
+  assert(threw, 'linePush_ must be disabled');
+});
+
+test('new-site release notice: key and settings required, send only queues, deliver-latest pushes once', () => {
+  const w = createWorld();
+  w.properties.CLAUDE_REPLY_KEY = 'claude-key';
+  const id = '11111111-1111-1111-1111-111111111111';
+  const now = () => new Date().toISOString();
+  const call = (body) => JSON.parse(w.api.doPost({ parameter: {}, postData: { type: 'text/plain', contents: JSON.stringify({ events: [], releaseNotification: Object.assign({ key: 'claude-key', versionId: id, label: 'v1', summary: 's' }, body) }) } }));
+  const origin = () => ({ source: 'cloudflare_deployment', worker: 'demo-worker', versionId: id, deploymentId: id, times: [now()], verifiedAt: now() });
+  const first = origin();
+  assert(call({ key: 'wrong' }).error === 'unauthorized', 'Wrong key must be rejected');
+  assert(call({ mode: 'send', origin: first }).error === 'invalid_release_origin', 'Missing NEW_SITE_WORKER must reject');
+  w.properties.NEW_SITE_WORKER = 'demo-worker';
+  assert(call({ mode: 'send', origin: first }).error === 'new_site_url_missing', 'Missing NEW_SITE_URL must reject');
+  w.properties.NEW_SITE_URL = 'https://new-site.example/';
+  const sent = call({ mode: 'send', origin: first });
+  assert(sent.ok && sent.queued && !sent.complete && w.calls.pushes.length === 0, 'send only queues: ' + JSON.stringify(sent));
+  const done = call({ mode: 'deliver-latest', origin: Object.assign({}, first, { verifiedAt: now() }) });
+  assert(done.ok && done.complete && w.calls.pushes.length === 1 && w.calls.pushes[0].messages[0].text.endsWith('https://new-site.example/'), 'Latest release should push once: ' + JSON.stringify(done));
+  call({ mode: 'deliver-latest', origin: Object.assign({}, first, { verifiedAt: now() }) });
+  assert(w.calls.pushes.length === 1, 'Must not push twice');
 });
 
 function seedOpenItems(w) {

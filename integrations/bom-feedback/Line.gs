@@ -43,6 +43,11 @@ const LINE_REPORT_MODES = { '選擇:問題': { label: '問題' }, '選擇:需求
 const DATA_PENDING_SECONDS = 1800;
 const LINE_MAX_IMAGES = 3;
 const LINE_COLUMNS = { status: 7, source: 11, imageLinks: 12, imageCount: 13, group: 14, reply: 15, replyStatus: 16, replyTime: 17 };
+// 省額度機制（2026-11-17）：主動推播（processLineOutbox→nqFlush_）持續受 deliveryEnabled 總開關保護，不受下列影響。
+// 這裡只在「同一則 LINE 訊息事件既有的 reply」裡，順便多附一行待通知清單；reply 不計入每月推播額度。
+const PIGGYBACK_MAX_ITEMS = 8; // 單次附帶上限，避免單則訊息過長
+let PIGGYBACK_GROUP_ = null; // 本次 handleLineEvent_ 允許附帶的群組；null 表示這次不附帶
+let PIGGYBACK_DONE_ = false; // 本次 reply 是否已經嘗試過附帶（同一事件只附帶一次，即使該事件連續呼叫多次 reply）
 
 // 「#更新」資料更新需求：另存「Data Requests」分頁（U001 起編號）；AI 只做比對預覽，寫入一律由維護者在 Claude 觸發
 const LINE_UPDATE_PREFIX = /^[#＃]\s*更新\s*/;
@@ -102,13 +107,13 @@ const LINE_TOOLS = [
 // ---------- Webhook 入口（由 Code.gs 的 doPost 轉進來） ----------
 
 function handleLineWebhook_(e, payload) {
+  if (Object.prototype.hasOwnProperty.call(payload, 'claudePending')) return json_(cottageClaudePendingCandidate_(payload.claudePending));
   // Claude 代發已核准回覆：沿用 events 路由（不必改 Code.gs），但用另一把 CLAUDE_REPLY_KEY 驗證
+  if (payload.releaseNotification) return json_(handleNewSiteRelease_(payload.releaseNotification));
   if (payload.claudeReply) return json_(handleClaudeReply_(payload.claudeReply));
   // Claude 改處理狀態：同一把 CLAUDE_REPLY_KEY 驗證，只改 G 欄，不發 LINE
   if (payload.claudeStatus) return json_(handleClaudeStatus_(payload.claudeStatus));
   if (payload.claudeLog) return json_(handleClaudeLog_(payload.claudeLog));
-  // 本機門鈴：只查有沒有新編號或新補充，不含描述、補充內容、群組或連結
-  if (payload.claudePending) return json_(handleClaudePending_(payload.claudePending));
 
   // 暗號不對就當作沒看到，不透露任何資訊
   const key = e && e.parameter ? String(e.parameter.k || '') : '';
@@ -143,6 +148,8 @@ function handleLineEvent_(event) {
     lineReply_(event.replyToken, '大家好，我是 Debug 小幫手 🤖\n・網站有問題或想調整：打「#回報」從選單選擇，或直接打「#回報 問題描述」，可以接著貼截圖。\n・要更新資料：打「#更新」，從選單選擇資料類型後傳 Excel 檔。\n・查進度、看說明、常用網站：打「#小幫手」。\n一般聊天我不會回、也不會記錄。');
     return;
   }
+  // 只在 message／postback（本來就會 reply 的事件）順便附帶待通知清單；join 不附帶。
+  PIGGYBACK_GROUP_ = groupId; PIGGYBACK_DONE_ = false;
   // 卡片上的日期時間轉盤（datetimepicker）選完後送回 postback，不是文字訊息
   if (event.type === 'postback' && event.postback) {
     handleLinePostback_(event, groupId, source.userId || 'unknown');
@@ -158,6 +165,9 @@ function handleLineEvent_(event) {
 
 function handleLineText_(event, groupId, userId, rawText) {
   const text = String(rawText).trim();
+  const query=text.match(/^[#＃]?\s*查\s*([FU]\d{3,})\s*$/i);
+  if(query){nqQuery_(event,groupId,query[1].toUpperCase());return;}
+  if(/^[#＃]?\s*查待辦\s*$/.test(text)){if(requireLineAdmin_(event,userId))showTodoList_(event);return;}
   const current = getLinePending_(groupId, userId);
   // 轉盤已選好日期、正在等名稱時，對方回「#新增行程 名稱」（沒寫日期）：當成名稱，沿用已選的日期，不要白白取消
   if (current && current.kind === 'calAdd' && LINE_CAL_ADD_PREFIX.test(text)) {
@@ -646,53 +656,32 @@ function notifyDataRequest_(requestId, now, type, description) {
  * payload：{ events: [], claudeReply: { key, id, text, fixed } }；key 需等於指令碼屬性 CLAUDE_REPLY_KEY。
  */
 function handleClaudeReply_(request) {
-  const expected = PropertiesService.getScriptProperties().getProperty('CLAUDE_REPLY_KEY');
-  if (!expected || String(request.key || '') !== expected) return { ok: false, error: 'unauthorized' };
-
-  const id = String(request.id || '').trim().toUpperCase();
-  if (!/^[FU]\d{3,}$/.test(id)) return { ok: false, error: 'invalid id' };
-  const text = String(request.text || '').trim();
-  if (!text || text.length > 4800) return { ok: false, error: 'text must be 1-4800 characters' };
-
-  const isData = id.charAt(0) === 'U';
-  const columns = isData ? DATA_COLUMNS : LINE_COLUMNS;
-  const fixed = !isData && request.fixed === true;
-
-  return withLock_(function () {
-    const sheet = isData
-      ? SpreadsheetApp.openById(requiredProperty_('SPREADSHEET_ID')).getSheetByName(DATA_REQUEST_SHEET)
-      : getSheet_(FEEDBACK_SHEET);
-    const rowNumber = sheet ? findFeedbackRow_(sheet, id) : 0;
-    if (!rowNumber) return { ok: false, error: 'id not found' };
-    const row = sheet.getRange(rowNumber, 1, 1, columns.replyTime).getValues()[0];
-    const groupId = String(row[columns.group - 1] || '');
-    if (!groupId || !isAllowedLineGroup_(groupId)) return { ok: false, error: 'no allowed LINE group for this id' };
-
-    // 同一段文字已送過就不重送（避免重複呼叫洗版）
-    const previousStatus = String(row[columns.replyStatus - 1]);
-    if (String(row[columns.reply - 1]).trim() === text && (previousStatus === '已發送' || previousStatus === '修好已通知')) {
-      return { ok: true, id: id, sent: false, duplicate: true };
-    }
-
-    const tail = fixed ? `\n沒問題的話請回「${id} OK」` : '';
-    // 有卡片資料就送 LINE 卡片（Flex），卡片失敗時退回純文字，確保一定送得出去
-    let sent = false;
-    if (request.card) {
-      try {
-        sent = lineApi_('https://api.line.me/v2/bot/message/push', {
-          to: groupId,
-          messages: [{ type: 'flex', altText: `${id}：${text}`.slice(0, 390), contents: buildDataUpdateCard_(id, request.card) }]
-        });
-      } catch (cardError) {
-        console.error(cardError);
-      }
-    }
-    if (!sent) sent = linePush_(groupId, `${id}：${text}${tail}`);
-    sheet.getRange(rowNumber, columns.reply).setValue(sheetText_(text));
-    sheet.getRange(rowNumber, columns.replyStatus).setValue(sent ? (fixed ? '修好已通知' : '已發送') : '發送失敗');
-    sheet.getRange(rowNumber, columns.replyTime).setValue(new Date());
-    return { ok: sent, id: id, sent: sent };
+  const expected=PropertiesService.getScriptProperties().getProperty('CLAUDE_REPLY_KEY');
+  if(!expected || String(request.key||'')!==expected) return {ok:false,error:'unauthorized'};
+  const id=String(request.id||'').trim().toUpperCase(), text=String(request.text||'').trim();
+  if(!/^[FU]\d{3,}$/.test(id))return {ok:false,error:'invalid id'};
+  if(!text || text.length>4800)return {ok:false,error:'text must be 1-4800 characters'};
+  const data=id.charAt(0)==='U', columns=data?DATA_COLUMNS:LINE_COLUMNS, fixed=!data&&request.fixed===true;
+  const kind=request.notificationKind==='decision'||request.notificationKind==='exception'?request.notificationKind:'normal';
+  const result=withLock_(function(){
+    const sheet=data?SpreadsheetApp.openById(requiredProperty_('SPREADSHEET_ID')).getSheetByName(DATA_REQUEST_SHEET):getSheet_(FEEDBACK_SHEET);
+    const row=sheet?findFeedbackRow_(sheet,id):0;
+    if(!row)return {ok:false,error:'id not found'};
+    const values=sheet.getRange(row,1,1,columns.replyTime).getValues()[0], group=String(values[columns.group-1]||'');
+    if(!isAllowedLineGroup_(group))return {ok:false,error:'no allowed LINE group for this id'};
+    if(String(values[columns.reply-1]).trim()===text && ['已發送','修好已通知'].indexOf(String(values[columns.replyStatus-1]))>=0)return {ok:true,id:id,sent:false,duplicate:true};
+    const message=id+'：'+text+(fixed?'\n沒問題的話請回「'+id+' OK」':'');
+    const ref={sheet:data?DATA_REQUEST_SHEET:FEEDBACK_SHEET,id:id,reply:text,fixed:fixed};
+    if(request.card)buildDataUpdateCard_(id,request.card);
+    const queued=nqEnqueueLocked_(group,id,message,kind,ref,request.card,nqRowOrigin_(sheet,row,id,text));
+    if(!queued.ok || queued.held)return Object.assign({id:id},queued);
+    sheet.getRange(row,columns.reply).setValue(sheetText_(text));
+    if(!queued.sent)sheet.getRange(row,columns.replyStatus).setValue(kind!=='normal'?'待即時通知':fixed?'修好待摘要':'待摘要');
+    // Receipt timestamps remain actual send times, never enqueue times.
+    return Object.assign({id:id},queued);
   });
+  if(result.ok && result.queued && kind!=='normal')nqFlush_(new Date(),true);
+  return result;
 }
 
 // PN_Project_Map 更新紀錄（另一份 Sheet，指令碼屬性 UPDATE_LOG_SHEET_ID）：Claude 寫入 PN_Project_Map 後追加本次每一筆。
@@ -727,30 +716,6 @@ function handleClaudeStatus_(request) {
   const expected = PropertiesService.getScriptProperties().getProperty('CLAUDE_REPLY_KEY');
   if (!expected || String(request.key || '') !== expected) return { ok: false, error: 'unauthorized' };
   return setReportStatus_(request.id, request.status, request.project, request.summary);
-}
-
-/**
- * 本機門鈴每分鐘呼叫：回傳 F／U 每列的編號、處理狀態、同事補充時間，讓本機比對 processed.json 決定要不要叫醒 Claude。
- * payload：{ events: [], claudePending: { key } }；只讀，不寫 Sheet、不發 LINE。
- */
-function handleClaudePending_(request) {
-  const expected = PropertiesService.getScriptProperties().getProperty('CLAUDE_REPLY_KEY');
-  if (!expected || String(request.key || '') !== expected) return { ok: false, error: 'unauthorized' };
-  const book = SpreadsheetApp.openById(requiredProperty_('SPREADSHEET_ID'));
-  const items = [];
-  [[FEEDBACK_SHEET, 'F'], [DATA_REQUEST_SHEET, 'U']].forEach(function (pair) {
-    const sheet = book.getSheetByName(pair[0]);
-    const lastRow = sheet ? sheet.getLastRow() : 0;
-    if (lastRow < 5) return;
-    const timeColumn = SUPPLEMENT_COLUMNS[pair[1]].time;
-    sheet.getRange(5, 1, lastRow - 4, timeColumn).getValues().forEach(function (row) {
-      const id = String(row[0] || '').trim();
-      if (!/^[FU]\d{3,}$/.test(id) || id.charAt(0) !== pair[1]) return;
-      const time = row[timeColumn - 1];
-      items.push({ id: id, status: String(row[6] || ''), supplementAt: time instanceof Date ? time.toISOString() : String(time || '') });
-    });
-  });
-  return { ok: true, items: items };
 }
 
 /** 改 BOM Feedback／Data Requests 的處理狀態（G 欄）；只接受該分頁下拉選單有的值。U 列可另帶 project 寫入「判定專案」欄（N 欄），F 列可另帶 summary 寫入「問題摘要」欄（T 欄），其他欄位不動。 */
@@ -1942,16 +1907,16 @@ function closeLineReport_(event, groupId, reportId) {
  * 2. 回覆狀態 = 核准發送／修好待通知 → 推送到該群組，改為「已發送」／「修好已通知」；同事回 OK 後才改「已解決」。
  */
 function processLineOutbox() {
-  try { collectMergedPullRequests_(); } catch (error) { console.error(error); }
-  try { notifySiteUpdates_(); } catch (error) { console.error(error); }
-  try { checkLineQuota_(); } catch (error) { console.error(error); }
-  try { sendDailySummary_(new Date()); } catch (error) { console.error(error); }
-  try { sendFixedReminders_(new Date()); } catch (error) { console.error(error); }
+  try { collectMergedPullRequests_(); } catch(error) { console.error(error); }
+  try { notifySiteUpdates_(); } catch(error) { console.error(error); }
+  try { checkLineQuota_(); } catch(error) { console.error(error); }
+  try { sendFixedReminders_(new Date()); } catch(error) { console.error(error); }
   sendApprovedLineReplies_();
+  nqFlush_(new Date(),false);
 }
 
 // 每日總表：台北時間 18:00 後第一次執行時，把各群組自己的未結案回報（F）與更新需求（U）推到該群組，每天一次；沒有未結案就不發。
-const DAILY_SUMMARY_HOUR = 18;
+const DAILY_SUMMARY_HOUR = 17;
 const DAILY_SUMMARY_MAX_ITEMS = 20;
 // 手動提前發總表：在 Apps Script 編輯器選這個函式按「執行」；當天 18:00 的自動發送不會再重複。
 function sendDailySummaryNow() {
@@ -1959,21 +1924,8 @@ function sendDailySummaryNow() {
 }
 
 function sendDailySummary_(now, force) {
-  const props = PropertiesService.getScriptProperties();
-  const hour = Number(Utilities.formatDate(now, 'Asia/Taipei', 'H'));
-  const today = Utilities.formatDate(now, 'Asia/Taipei', 'yyyy-MM-dd');
-  if (!force && (!(hour >= DAILY_SUMMARY_HOUR) || props.getProperty('LINE_SUMMARY_LAST_DATE') === today)) return;
-  props.setProperty('LINE_SUMMARY_LAST_DATE', today);
-
-  const byGroup = collectOpenItems_();
-  Object.keys(byGroup).forEach(function (groupId) {
-    const items = byGroup[groupId];
-    const shown = items.slice(0, DAILY_SUMMARY_MAX_ITEMS).map(function (item) { return item.line; });
-    const more = items.length > shown.length ? [`…其餘 ${items.length - shown.length} 筆略`] : [];
-    const text = [`📋 回報處理進度（${Utilities.formatDate(now, 'Asia/Taipei', 'MM/dd')}）未結案 ${items.length} 筆`, '━━━━━━━━━━━━']
-      .concat(shown, more, ['━━━━━━━━━━━━', '有問題打「#回報 問題描述」']).join('\n');
-    linePush_(groupId, text);
-  });
+  // Manual entry uses the same weekday/time/deduplication policy; no force bypass.
+  nqFlush_(now,false);
 }
 
 /**
@@ -2036,7 +1988,7 @@ function sendFixedReminders_(now) {
     const reportedAt = isSheetDate_(row[1]) ? row[1] : null;
     const text = buildFixedReminderText_(id, reportedAt, String(row[4] || ''), String(row[FEEDBACK_EXTRA_COLUMNS.summary - 1] || ''), notifiedAt, String(row[LINE_COLUMNS.reply - 1] || ''));
     // 發送失敗不寫時間，下次（10 分鐘後）再試
-    if (linePush_(groupId, text)) withLock_(function () { sheet.getRange(index + 5, FEEDBACK_EXTRA_COLUMNS.remindedAt).setValue(new Date()); });
+    nqEnqueue_(groupId,'reminder:'+id+':'+notifiedAt.toISOString(),text,'normal',{sheet:FEEDBACK_SHEET,id:id,reply:String(row[LINE_COLUMNS.reply-1]||'').trim(),reminder:true},nqRowOrigin_(sheet,index+5,id,String(row[LINE_COLUMNS.reply-1]||'').trim()));
   });
 }
 
@@ -2097,7 +2049,7 @@ function notifySiteUpdates_() {
   const fresh = [];
   for (let i = 0; i < ready.length && ready[i].sha !== lastSha; i += 1) fresh.push(ready[i]);
   if (!fresh.length) return;
-  props.setProperty('LINE_SITE_LAST_SHA', ready[0].sha);
+
 
   const lines = fresh.map(function (commit) {
     const subject = String(commit.commit.message || '').split('\n')[0];
@@ -2113,7 +2065,8 @@ function notifySiteUpdates_() {
     .concat(lines.map(function (line) { return `・${line.version} ${line.summary}`.slice(0, 200); }))
     .concat(['請重新整理網頁（Ctrl+F5）後使用', LINE_SITE_URL]).join('\n');
   String(props.getProperty('LINE_GROUP_IDS') || '').split(',').map(function (id) { return id.trim(); }).filter(Boolean)
-    .forEach(function (groupId) { linePush_(groupId, text); });
+    .forEach(function (groupId) { const q=nqEnqueue_(groupId,'site:'+ready[0].sha,text,'normal',null,{source:'github_commit',times:fresh.map(function(c){return c.commit.committer.date;})});if(!q.ok)throw new Error('Site notification enqueue failed'); });
+  props.setProperty('LINE_SITE_LAST_SHA', ready[0].sha);
 }
 
 // GitHub API 未帶 token 時共用 Google IP 的每小時 60 次額度，常被擋（403）；指令碼屬性 GITHUB_TOKEN（只讀公開 repo 即可）有設定就帶上。
@@ -2145,6 +2098,7 @@ function collectMergedPullRequests_() {
       if (!rowNumber) return;
       const replyStatus = String(sheet.getRange(rowNumber, LINE_COLUMNS.replyStatus).getValue());
       if (replyStatus.indexOf('修好') === 0 || replyStatus === '同事已確認') return;
+      nqRememberMerge_(idMatch[1],`${reply}\n（PR #${pull.number}）`,pull.merged_at);
       sheet.getRange(rowNumber, LINE_COLUMNS.status).setValue('處理中');
       sheet.getRange(rowNumber, LINE_COLUMNS.reply).setValue(sheetText_(`${reply}\n（PR #${pull.number}）`));
       sheet.getRange(rowNumber, LINE_COLUMNS.replyStatus).setValue('修好待通知');
@@ -2160,25 +2114,18 @@ function sendApprovedLineReplies_() {
 }
 
 function sendApprovedRepliesFrom_(sheet, columns) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 5) return;
-  const rows = sheet.getRange(5, 1, lastRow - 4, columns.replyTime).getValues();
-  rows.forEach(function (row, index) {
-    const replyStatus = String(row[columns.replyStatus - 1]);
-    if (replyStatus !== '核准發送' && replyStatus !== '修好待通知') return;
-    const rowNumber = index + 5;
-    const reportId = String(row[0]);
-    const groupId = String(row[columns.group - 1] || '');
-    const reply = String(row[columns.reply - 1] || '').trim();
-    if (!groupId || !reply) {
-      sheet.getRange(rowNumber, columns.replyStatus).setValue(groupId ? '缺回覆內容' : '非 LINE 來源');
-      return;
-    }
-    const fixed = replyStatus === '修好待通知';
-    const tail = fixed ? `\n沒問題的話請回「${reportId} OK」` : '';
-    const ok = linePush_(groupId, `${reportId}：${reply}${tail}`);
-    sheet.getRange(rowNumber, columns.replyStatus).setValue(ok ? (fixed ? '修好已通知' : '已發送') : '發送失敗');
-    sheet.getRange(rowNumber, columns.replyTime).setValue(new Date());
+  return withLock_(function(){
+    const last=sheet.getLastRow();if(last<5)return;
+    sheet.getRange(5,1,last-4,columns.replyTime).getValues().forEach(function(row,index){
+      const state=String(row[columns.replyStatus-1]);
+      if(state!=='核准發送' && state!=='修好待通知')return;
+      const id=String(row[0]), group=String(row[columns.group-1]||''), reply=String(row[columns.reply-1]||'').trim();
+      if(!group || !reply || !isAllowedLineGroup_(group))return;
+      const fixed=state==='修好待通知';
+      const ref={sheet:id.charAt(0)==='U'?DATA_REQUEST_SHEET:FEEDBACK_SHEET,id:id,reply:reply,fixed:fixed};
+      const q=nqEnqueueLocked_(group,id,id+'：'+reply+(fixed?'\n沒問題的話請回「'+id+' OK」':''),'normal',ref,null,nqRowOrigin_(sheet,index+5,id,reply));
+      if(q.ok && !q.sent && !q.held)sheet.getRange(index+5,columns.replyStatus).setValue(fixed?'修好待摘要':'待摘要');
+    });
   });
 }
 
@@ -2308,7 +2255,51 @@ function lineReply_(replyToken, text) {
 
 function lineReplyMessages_(replyToken, messages) {
   if (!replyToken) return false;
-  return lineApi_('https://api.line.me/v2/bot/message/reply', { replyToken: replyToken, messages: messages });
+  let finalMessages = messages;
+  // 同一事件只嘗試附帶一次：就算這個事件的處理流程連續呼叫多次 reply，也不會附帶兩次或洗版。
+  if (!PIGGYBACK_DONE_ && PIGGYBACK_GROUP_ && Array.isArray(messages) && messages.length < 5) {
+    PIGGYBACK_DONE_ = true;
+    try {
+      const piggyback = collectReplyPiggyback_(PIGGYBACK_GROUP_);
+      if (piggyback) finalMessages = messages.concat([{ type: 'text', text: piggyback.text }]);
+    } catch (error) {
+      console.error(error); // 附帶失敗不能連累原本要回的那句話
+    }
+  }
+  const ok = lineApi_('https://api.line.me/v2/bot/message/reply', { replyToken: replyToken, messages: finalMessages });
+  // 真的送出成功才把這批標記已送達（Sheet 回覆欄、Outbox state），送失敗保留 pending，下次有人說話再試。
+  if (ok && finalMessages !== messages) commitReplyPiggyback_();
+  return ok;
+}
+
+// 這個群組目前有沒有「待摘要／修好待摘要」的 F／U 通知可以順便附帶；有就回傳待送文字＋涉及的事件，否則回傳 null。
+// 只挑一般通知（normal kind、非 release:、未被 hold、來源時間合法），跟 nqFlush_ digest 批次用同一套資格判斷，不繞過任何安全檢查。
+function collectReplyPiggyback_(groupId) {
+  const sheet = nqStore_(), records = nqRead_(sheet), control = nqControl_(records);
+  const items = records.filter(function (x) {
+    return x.type === 'event' && x.state === 'pending' && x.group === groupId && x.kind === 'normal' &&
+      !/^release:/.test(x.eventId || '') && !nqBlockedId_(x.eventId, x.ref) && !nqOriginReason_(control, x.origin);
+  }).slice(0, PIGGYBACK_MAX_ITEMS);
+  if (!items.length) return null;
+  const text = items.map(function (x) { return '・' + String(x.text || '').replace(/\s+/g, ' ').slice(0, 200); }).join('\n') +
+    '\n完整內容請輸入「查 U編號」或「查 F編號」。';
+  PIGGYBACK_PENDING_ = { sheet: sheet, records: records, items: items };
+  return { text: text };
+}
+let PIGGYBACK_PENDING_ = null; // collectReplyPiggyback_ 準備好、等這次 reply 真的送出成功才寫回的那一批
+
+// reply 真的送出成功後才呼叫：沿用既有 nqCommitRefs_（跟批次送達走同一條驗證過的寫回邏輯），
+// 標記這批事件 state=sent、寫回 Sheet 回覆欄／回覆時間；「同事已確認」或群組／內容對不上的列維持既有保護不覆寫。
+function commitReplyPiggyback_() {
+  if (!PIGGYBACK_PENDING_) return;
+  const pending = PIGGYBACK_PENDING_; PIGGYBACK_PENDING_ = null;
+  withLock_(function () {
+    const sheet = nqStore_(), records = nqRead_(sheet), now = new Date();
+    const keys = pending.items.map(function (x) { return x.key; });
+    const stillPending = keys.filter(function (key) { const item = records.find(function (x) { return x.key === key; }); return item && item.state === 'pending'; });
+    if (!stillPending.length) return; // 已經被別的流程（排程、另一則訊息）處理掉，不重複寫
+    nqCommitRefs_(sheet, records, { items: stillPending, sentAt: now.toISOString() });
+  });
 }
 
 /** 「#更新」選單：每個可自動處理的資料類型一顆按鈕，最後一顆給其他資料（人工處理）。 */
@@ -2528,7 +2519,8 @@ function buildReportMenuCard_() {
 }
 
 function linePush_(to, text) {
-  return lineApi_('https://api.line.me/v2/bot/message/push', { to: to, messages: [{ type: 'text', text: text }] });
+  // Prevent overlooked legacy callers from bypassing the persistent outbox.
+  throw new Error('Direct push disabled; use notification queue');
 }
 
 // ---------- 推播額度 ----------
@@ -2568,6 +2560,7 @@ function checkLineQuota_() {
 }
 
 function lineApi_(url, body) {
+  if(url.indexOf('/message/push')>=0)throw new Error('Direct push disabled');
   const response = UrlFetchApp.fetch(url, {
     method: 'post',
     contentType: 'application/json',
@@ -2628,4 +2621,144 @@ function showPnMapUpdateDate_(event) {
     message = 'PN_Project_Map 讀取失敗，目前無法確認更新日，請稍後再試。';
   }
   lineReply_(event.replyToken, message);
+}
+
+// New-site release notices. Reuses existing CLAUDE_REPLY_KEY, LINE token and group allowlist.
+// Installation: route payload.releaseNotification here in handleLineWebhook_.
+// Authenticated release provenance. Website deployment and notification delivery stay separate.
+function newSiteOriginValid_(origin,id,fresh) {
+  const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const worker=PropertiesService.getScriptProperties().getProperty('NEW_SITE_WORKER');
+  if(!worker||!origin||origin.source!=='cloudflare_deployment'||origin.worker!==worker||origin.versionId!==id||!uuid.test(id)||!uuid.test(origin.deploymentId||'')||!Array.isArray(origin.times)||origin.times.length!==1)return false;
+  const at=nqTimestamp_(origin.times[0]),verified=nqTimestamp_(origin.verifiedAt),now=Date.now();
+  return Number.isFinite(at)&&Number.isFinite(verified)&&at<=verified&&verified<=now&&(!fresh||now-verified<=60000);
+}
+// Owner-approved automatic latest-only delivery begins here; preexisting notices stay untouched.
+const NEW_SITE_AUTO_DELIVERY_SINCE = '2026-11-04T04:40:29.000Z';
+function newSiteRecoveryOriginValid_(origin) {
+  return !!origin&&newSiteOriginValid_(origin,origin.versionId,true)&&
+    Date.parse(origin.times[0])>=Date.parse(NEW_SITE_AUTO_DELIVERY_SINCE);
+}
+function newSiteRecoveryScopeValid_(origin,batch,records) {
+  if(!newSiteRecoveryOriginValid_(origin))return false;
+  const raw=PropertiesService.getScriptProperties().getProperty('NEW_SITE_RELEASE_LATEST_PROVENANCE');
+  const latest=raw?JSON.parse(raw):null;
+  if(!latest||latest.versionId!==origin.versionId||latest.deploymentId!==origin.deploymentId||latest.times[0]!==origin.times[0])return false;
+  return batch.kind==='release'&&Array.isArray(batch.items)&&batch.items.length===1&&records.some(function(x){return x.key===batch.items[0]&&x.type==='event'&&x.eventId==='release:'+origin.versionId&&x.group===batch.group&&x.text===batch.text&&x.origin&&x.origin.deploymentId===origin.deploymentId&&x.origin.times[0]===origin.times[0];});
+}
+function newSiteStatus_(id,state,records,control) {
+  const keys=state&&state.notificationKeys||[],items=records.filter(function(x){return x.type==='event'&&x.eventId==='release:'+id;});
+  const sentGroups=keys.filter(function(k){return records.some(function(x){return x.key===k&&x.state==='sent';});}).length;
+  const complete=!!state&&(!!state.complete||keys.length>0&&sentGroups===keys.length);
+  const reasons=items.filter(function(x){return x.state==='held_legacy';}).map(function(x){return x.holdReason||'held';});
+  const errors=records.filter(function(x){return x.type==='batch'&&x.kind==='release'&&x.items&&x.items.some(function(k){return keys.indexOf(k)>=0;})&&x.state!=='sent';}).map(function(x){return x.error||x.state;});
+  const otherEvents=records.filter(function(x){return x.type==='event'&&x.eventId!=='release:'+id;}).map(function(x){const c=Object.assign({},x);delete c.row;return c;});
+  return {ok:true,kind:'workspace-release-v1',versionId:id,known:!!state,complete:complete,sent:complete,queued:!!state&&!complete,sentGroups:sentGroups,held:reasons.length>0,holdReason:reasons.join(','),deliveryError:errors.join(','),deliveryEnabled:!!control&&control.deliveryEnabled,otherEventCount:otherEvents.length,otherEventsFingerprint:sha256_(JSON.stringify(otherEvents))};
+}
+function handleNewSiteRelease_(request) {
+  const props=PropertiesService.getScriptProperties(),expected=props.getProperty('CLAUDE_REPLY_KEY'),kind='workspace-release-v1';
+  if(!expected||String(request.key||'')!==expected)return {ok:false,error:'unauthorized'};
+  if(request.mode==='capabilities')return {ok:true,kind:kind,ready:true,queuedDelivery:true,provenanceVersion:1,latestOnlyAutoDelivery:true,autoDeliverySince:NEW_SITE_AUTO_DELIVERY_SINCE};
+  const id=String(request.versionId||'').toLowerCase();
+  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))return {ok:false,kind:kind,error:'invalid_version'};
+  return withLock_(function(){
+    const key='NEW_SITE_RELEASE_'+id,raw=props.getProperty(key);let state=raw?JSON.parse(raw):null;
+    if(state&&!state.notificationKeys&&!state.complete)return {ok:false,kind:kind,error:'legacy_pending_requires_review'};
+    // Read-only status must not create a missing sheet.
+    const book=SpreadsheetApp.openById(requiredProperty_('SPREADSHEET_ID')),sheet=book.getSheetByName(NQ_SHEET);
+    if(!sheet)return {ok:false,kind:kind,error:'queue_not_initialized'};
+    let records=nqRead_(sheet);const control=nqControl_(records);
+    const status=function(){return newSiteStatus_(id,state,nqRead_(sheet),control);};
+    if(request.mode==='status')return status();
+    if(['send','deliver-latest'].indexOf(request.mode)<0)return {ok:false,kind:kind,error:'invalid_mode'};
+    const origin=request.origin;
+    if(!newSiteOriginValid_(origin,id,true))return {ok:false,kind:kind,error:'invalid_release_origin'};
+    const reason=nqOriginReason_(control,origin);if(reason)return {ok:false,kind:kind,error:reason};
+    const latestRaw=props.getProperty('NEW_SITE_RELEASE_LATEST_PROVENANCE'),latest=latestRaw?JSON.parse(latestRaw):null;
+    if(latest&&latest.versionId!==id&&Date.parse(latest.times[0])>=Date.parse(origin.times[0]))return {ok:false,kind:kind,error:'superseded_release'};
+    const label=String(request.label||'').trim(),summary=String(request.summary||'').trim();
+    if(!label||label.length>60||!summary||summary.length>600||/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(label+summary))return {ok:false,kind:kind,error:'invalid_notice'};
+    const siteUrl=props.getProperty('NEW_SITE_URL');
+    if(!siteUrl)return {ok:false,kind:kind,error:'new_site_url_missing'};
+    const text='🆕 料號管理中心【新站】已更新\n'+label+'\n'+summary+'\n請按 Ctrl+F5 重新整理後使用\n'+siteUrl;
+    const fingerprint=sha256_(text);
+    if(state&&state.fingerprint!==fingerprint)return {ok:false,kind:kind,error:'version_content_changed'};
+    if(state&&status().complete)return Object.assign(status(),{duplicate:true});
+    if(state&&(!state.origin||state.origin.deploymentId!==origin.deploymentId||state.origin.times[0]!==origin.times[0]))return {ok:false,kind:kind,error:'release_origin_changed'};
+    const groups=String(props.getProperty('LINE_GROUP_IDS')||'').split(',').map(function(x){return x.trim();}).filter(Boolean);
+    if(!groups.length)return {ok:false,kind:kind,error:'no_allowed_groups'};
+    if(request.mode==='deliver-latest'&&!newSiteRecoveryOriginValid_(origin))return {ok:false,kind:kind,error:'recovery_not_authorized'};
+    if(!state){
+      const keys=groups.map(function(group){const q=nqEnqueueLocked_(group,'release:'+id,text,'normal',null,null,origin);if(!q.ok)throw new Error('Release enqueue failed');return q.notificationKey;});
+      state={fingerprint:fingerprint,notificationKeys:keys,complete:false,origin:origin};props.setProperty(key,JSON.stringify(state));
+    }
+    props.setProperty('NEW_SITE_RELEASE_LATEST_PROVENANCE',JSON.stringify(origin));
+    if(request.mode==='send')return Object.assign(status(),{duplicate:!!raw});
+    records=nqRead_(sheet);
+    const items=state.notificationKeys.map(function(k){return records.find(function(x){return x.key===k;});});
+    // Validate every target before any repair; never flush the general queue.
+    if(items.some(function(x){return !x||x.type!=='event'||x.eventId!=='release:'+id||x.text!==text||groups.indexOf(x.group)<0||x.state==='held_legacy';}))return {ok:false,kind:kind,error:'recovery_requires_review'};
+    for(const item of items){
+      if(item.state==='sent')continue;
+      let batch=records.find(function(x){return x.type==='batch'&&x.items&&x.items.indexOf(item.key)>=0;});
+      if(batch&&(batch.kind!=='release'||batch.items.length!==1))return {ok:false,kind:kind,error:'mixed_batch_requires_review'};
+      const proposed=batch||{key:'release-batch-'+sha256_(item.key),type:'batch',group:item.group,kind:'release',items:[item.key],text:item.text,state:'pending',retryKey:Utilities.getUuid(),createdAt:new Date().toISOString()};
+      const candidateRecords=records.map(function(x){return x.key===item.key?Object.assign({},x,{origin:origin}):x;});
+      if(!newSiteRecoveryScopeValid_(origin,proposed,candidateRecords))return {ok:false,kind:kind,error:'recovery_not_authorized'};
+      item.origin=origin;if(item.state==='held_legacy'){item.state='pending';item.holdReason='';}nqSave_(sheet,item);
+      if(!batch){batch=proposed;nqSave_(sheet,batch);records.push(batch);item.state='batched';item.batchKey=batch.key;nqSave_(sheet,item);}
+      nqDeliverLocked_(sheet,records,batch,new Date(),origin);
+    }
+    return Object.assign(status(),{duplicate:false});
+  });
+}
+
+// Owner-only editor diagnostic. Reads current LINE push quota; does not send messages.
+function inspectNewSiteReleaseQuota() {
+  console.log(JSON.stringify(getLineQuota_()));
+}
+
+// LOCAL REVIEW CANDIDATE ONLY. Not installed or deployed.
+// Uses existing names; never creates Sheets, properties, triggers or messages.
+function cottageClaudePendingCandidate_(request) {
+  try {
+    const expected = PropertiesService.getScriptProperties().getProperty('CLAUDE_REPLY_KEY');
+    if (!expected || !request || typeof request.key !== 'string' || request.key !== expected)
+      return {ok:false,error:'unauthorized'};
+    const book = SpreadsheetApp.openById(requiredProperty_('SPREADSHEET_ID'));
+    const definitions = [
+      {name:FEEDBACK_SHEET,prefix:'F',time:19},
+      {name:DATA_REQUEST_SHEET,prefix:'U',time:13}
+    ];
+    const items = [];
+    for (const def of definitions) {
+      const sheet = book.getSheetByName(def.name);
+      // Missing source is an error, not an empty successful queue.
+      if (!sheet && def.prefix === 'U') continue; // Original SKILL: optional until first request.
+      if (!sheet) return {ok:false,error:'source_unavailable'};
+      const count = sheet.getLastRow() - 4;
+      if (count <= 0) continue;
+      // Bound failure, never silently truncate results.
+      if (count > 10000) return {ok:false,error:'source_limit'};
+      const ids = sheet.getRange(5,1,count,1).getValues();
+      const statuses = sheet.getRange(5,7,count,1).getValues();
+      const times = sheet.getRange(5,def.time,count,1).getValues();
+      const seen = new Set();
+      for (let i=0;i<count;i++) {
+        const id = String(ids[i][0] || '').trim().toUpperCase();
+        if (!/^[FU]\d{3,}$/.test(id) || id[0] !== def.prefix) continue;
+        if (seen.has(id)) return {ok:false,error:'ambiguous_id'};
+        seen.add(id);
+        const status = String(statuses[i][0] || '').trim();
+        const time = times[i][0];
+        if (time !== '' && time != null && (!(time instanceof Date) || !Number.isFinite(time.getTime())))
+          return {ok:false,error:'invalid_metadata'};
+        items.push({id,status,supplementAt:time instanceof Date ? time.toISOString() : ''});
+      }
+    }
+    return {ok:true,items};
+  } catch (_) {
+    // No raw exception or business contents in response/logs.
+    return {ok:false,error:'source_error'};
+  }
 }
