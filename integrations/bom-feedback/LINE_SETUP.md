@@ -46,6 +46,11 @@
 - 回覆同事：I 欄寫內容、J 欄改「核准發送」，由 processLineOutbox 送出。
 - 選用指令碼屬性 `DATA_REQUEST_FOLDER_ID`：Excel 另存的私人資料夾；未設定時存到 `FEEDBACK_IMAGE_FOLDER_ID`。
 
+## 通知佇列（NotificationQueue.gs）與新站通知
+
+- Apps Script 專案除了 Code.gs、Line.gs，還要有 `NotificationQueue.gs`。主動推播一律先進「LINE Notification Outbox」分頁：一般通知在有人觸發回覆時順便附帶，週五 17 點彙整保底。上文提到的「每日總表」與直接推播已停用。
+- 新站更新通知需要指令碼屬性 `NEW_SITE_URL`（通知裡附的網址）與 `NEW_SITE_WORKER`（部署服務名稱）；任一未設定就不會送出。部署本版本前要先填好。
+
 ## Sheet 欄位（BOM Feedback 分頁，第 4 列標題）
 
 | 欄 | 內容 | LINE 回報時 |
