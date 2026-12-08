@@ -1549,6 +1549,22 @@ test('helper menu exposes update date query', () => {
   const w=createWorld();w.post([w.text('#小幫手')]);assert(JSON.stringify(w.calls.replies).includes('#資料更新日'));
 });
 
+test('time written after the title still creates a timed event', () => {
+  const w=createWorld();
+  for (const text of ['同仁請假 13:00-18:00', '請假 時間點 13:00 - 18:00', '請假 時間：13:00-18:00']) {
+    const spec=w.context.parseCalendarSpec_('10/15 '+text, 20720);
+    assert(spec.time && spec.time.start===780 && spec.time.end===1080, 'time not parsed: '+text);
+    assert(!/13:00|時間/.test(spec.title), 'time left in title: '+spec.title);
+  }
+});
+test('typed add button works without a date picker, ignores chat, and cancel clears report wait', () => {
+  const w=createWorld();
+  w.post([w.text('#行事曆')]);assert(JSON.stringify(w.calls.replies).includes('#打字新增'));
+  w.post([w.text('#打字新增')]);assert(w.lastReply().includes('日期 時間 名稱'));
+  const before=w.calls.replies.length;w.post([w.text('大家午安')]);assert(w.calls.replies.length===before, 'chat must stay silent');
+  w.post([w.text('#回報 選擇:問題')]);w.post([w.text('#取消')]);assert(w.lastReply().includes('已取消這次回報'));
+});
+
 let passed = 0;
 for (const item of tests) {
   try {

@@ -70,7 +70,9 @@ const LINE_STATUS_LIST_MAX = 10;
 // 「#行程」Google「工作」行事曆：所有人可查、可新增；改／刪只限建立者與維護者。只用回覆（reply），不吃推播額度
 const LINE_CAL_MENU_PATTERN = /^[#＃]\s*(行事曆|行程選單)\s*$/;
 const LINE_CAL_LIST_PATTERN = /^[#＃]\s*(行程|行事曆)(?:\s+(\S[\s\S]*))?$/;
-const LINE_CAL_ADD_PREFIX = /^[#＃]\s*(新增行程|加行程)\s*/;
+const LINE_CAL_ADD_PREFIX = /^[#＃]\s*(新增行程|加行程|新行程)\s*/;
+// 電腦版 LINE 叫不出日期轉盤時的打字入口
+const LINE_CAL_TYPE_PATTERN = /^[#＃]\s*打字新增\s*$/;
 const LINE_CAL_EDIT_PATTERN = /^[#＃]\s*改行程\s*(C\d{3,})?\s*([\s\S]*)$/i;
 const LINE_CAL_DELETE_PATTERN = /^[#＃]\s*(確認)?刪行程\s*(C\d{3,})?\s*$/i;
 const LINE_CAL_LIST_MAX = 25;
@@ -166,11 +168,11 @@ function handleLineText_(event, groupId, userId, rawText) {
       return;
     }
   }
-  if (current && (current.kind === 'calAdd' || current.kind === 'calRange') &&
+  if (current && ['calAdd', 'calRange', 'calType', 'awaitReport'].indexOf(current.kind) >= 0 &&
       (LINE_MENU_PATTERN.test(text) || LINE_CAL_MENU_PATTERN.test(text) || LINE_CAL_ADD_PREFIX.test(text) || LINE_REPORT_PREFIX.test(text) || LINE_UPDATE_PREFIX.test(text) || /^[#＃]\s*取消\s*$/.test(text))) {
     CacheService.getScriptCache().remove(`LINE_PENDING_${groupId}_${userId}`);
     if (/^[#＃]\s*取消\s*$/.test(text)) {
-      lineReply_(event.replyToken, '已取消這次行程新增。');
+      lineReply_(event.replyToken, current.kind === 'awaitReport' ? '已取消這次回報。' : '已取消這次行程新增。');
       return;
     }
   }
@@ -232,6 +234,10 @@ function handleLineText_(event, groupId, userId, rawText) {
     return;
   }
 
+  if (LINE_CAL_TYPE_PATTERN.test(text)) {
+    startTypedCalendarAdd_(event, groupId, userId);
+    return;
+  }
   if (LINE_CAL_MENU_PATTERN.test(text)) {
     lineReplyMessages_(event.replyToken, [{ type: 'flex', altText: '工作行事曆：查詢或新增行程', contents: buildCalendarMenuCard_() }]);
     return;
@@ -297,6 +303,17 @@ function handleLineText_(event, groupId, userId, rawText) {
     if (addCalendarEventFromPicker_(event, userId, calPending, text)) {
       CacheService.getScriptCache().remove(`LINE_PENDING_${groupId}_${userId}`);
     }
+    return;
+  }
+
+  // 按了「打字新增」：下一句以日期開頭才當行程，其他聊天照舊不理
+  if (calPending && calPending.kind === 'calType') {
+    if (/^[#＃]/.test(text)) return;
+    const spec = parseCalendarSpec_(text, taipeiParts_(calendarNow_()).day);
+    if (!spec.range) return;
+    if (spec.error) lineReply_(event.replyToken, `${spec.error}，請再送一次。`);
+    else if (!spec.title) lineReply_(event.replyToken, '少了行程名稱，例如：12/8 13:00-18:00 請假');
+    else if (insertCalendarEvent_(event, userId, spec, spec.title)) CacheService.getScriptCache().remove(`LINE_PENDING_${groupId}_${userId}`);
     return;
   }
 
@@ -1066,7 +1083,9 @@ function parseCalendarTimeRange_(token) {
 
 /** 新增／修改共用：［日期或日期區間］［時間］［名稱］，三段都可省略，由呼叫端判斷缺什麼。 */
 function parseCalendarSpec_(text, today) {
-  const tokens = String(text || '').trim().split(/\s+/).filter(Boolean);
+  // 「13:00 - 18:00」先黏成一段
+  const joined = String(text || '').trim().replace(/(\d(?:[:：]\d{2}|點半?))\s*([~～到至-])\s*(?=\d{1,2}(?:[:：]\d{2}|點))/g, '$1$2');
+  const tokens = joined.split(/\s+/).filter(Boolean);
   const spec = { range: null, time: null, title: '', error: '' };
   let index = 0;
   if (index < tokens.length) {
@@ -1076,6 +1095,14 @@ function parseCalendarSpec_(text, today) {
   if (index < tokens.length) {
     spec.time = parseCalendarTimeRange_(tokens[index]);
     if (spec.time) index += 1;
+  }
+  // 時間寫在名稱後面（「12/8 請假 時間 13:00-18:00」）也要認得，不然會默默建成全天
+  if (!spec.time && tokens.length - index >= 2) {
+    spec.time = parseCalendarTimeRange_(tokens[tokens.length - 1].replace(/^時間點?[:：]?/, ''));
+    if (spec.time) {
+      tokens.pop();
+      if (tokens.length - index >= 2 && /^時間點?[:：]?$/.test(tokens[tokens.length - 1])) tokens.pop();
+    }
   }
   spec.title = tokens.slice(index).join(' ');
   if (spec.range && spec.range.end < spec.range.start) spec.error = '結束日期要晚於開始日期';
@@ -1288,6 +1315,15 @@ function createCalendarEvent_(event, userId, rawText) {
     return;
   }
   insertCalendarEvent_(event, userId, spec, spec.title);
+}
+
+function startTypedCalendarAdd_(event, groupId, userId) {
+  if (!userId || userId === 'unknown') {
+    lineReply_(event.replyToken, '請用一句打完：#新增行程 12/8 13:00-18:00 請假');
+    return;
+  }
+  putLinePending_(groupId, userId, { kind: 'calType' });
+  lineReply_(event.replyToken, '請直接回「日期 時間 名稱」（10 分鐘內有效），例如：\n12/8 13:00-18:00 請假\n不寫時間＝全天：12/8 請假\n不新增請打「#取消」');
 }
 
 /** 轉盤選好日期後回的名稱：日期、時間已在 pending，這句只當名稱。 */
@@ -1795,7 +1831,7 @@ function buildCalendarMenuCard_() {
     type: 'bubble',
     header: { type: 'box', layout: 'vertical', contents: [
       { type: 'text', text: '工作行事曆', weight: 'bold' },
-      { type: 'text', text: '查行程或新增，按鈕會跳出日期轉盤', size: 'xs' }
+      { type: 'text', text: '手機：按鈕選日期｜電腦版：用「打字新增」', size: 'xs' }
     ] },
     body: {
       type: 'box', layout: 'vertical', spacing: 'sm',
@@ -1809,7 +1845,8 @@ function buildCalendarMenuCard_() {
           calendarPicker_('primary', '全天', 'cal=add&mode=allday', 'date', today, minDay, maxDay),
           calendarPicker_('primary', '指定時間', 'cal=add&mode=timed', 'datetime', today, minDay, maxDay)
         ]),
-        calendarPicker_('primary', '跨天（先選開始日、再選結束日）', 'cal=add&mode=range1', 'date', today, minDay, maxDay)
+        calendarPicker_('primary', '跨天（先選開始日、再選結束日）', 'cal=add&mode=range1', 'date', today, minDay, maxDay),
+        helperButton_('secondary', '', '⌨️ 打字新增（電腦版）', '#打字新增')
       ]
     },
     footer: { type: 'box', layout: 'vertical', contents: [
