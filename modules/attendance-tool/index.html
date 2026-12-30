@@ -316,7 +316,7 @@
   <aside class="sidebar">
     <div class="brand">
       <div class="brand-title">🕒 出勤管理中心</div>
-      <div class="brand-version">v10.4 · 本機 Excel 工具</div>
+      <div class="brand-version">v10.5 · 本機 Excel 工具</div>
     </div>
     <nav>
       <div class="nav-section">出勤工具</div>
@@ -353,7 +353,7 @@
       <div>4. 儲存格未反灰，且為週一至週五 → 填寫</div>
       <div style="margin-top:8px;">每個工作日隨機套用規則 1 或規則 2，並在區間內隨機取分鐘，讓時間看起來自然。</div>
       <div style="margin-top:8px;">若儲存格反灰狀態與星期六日不一致（例如平日被反灰、或週六日未反灰），會跳出視窗讓你逐筆確認是否要填寫。</div>
-      <div style="margin-top:8px;"><b>產生前會顯示「本月出勤確認」：</b>已有資料預設保留；時數假可快速選 1／2／4 小時或自訂，詳細時間與時數雙向連動並扣除 12:00～13:00 午休；實際上下班預設與假別時間相同，可再自行修改；備註寫入 H 欄。</div>
+      <div style="margin-top:8px;"><b>產生前會顯示「本月出勤確認」：</b>已有資料預設保留；時數假可快速選 1／2／4 小時或自訂，詳細時間與時數雙向連動並扣除 12:00～13:00 午休；上下班沿用原紀錄，兩格皆空時匯出會依剩餘時段預填，請核對實際出勤；備註寫入 H 欄。</div>
       <div style="margin-top:8px;">時間選擇一律採 24 小時制，分鐘僅提供 00／10／20／30／40／50。</div>
     </div>
   </details>
@@ -387,7 +387,7 @@
 <script>
 // Bump this every time the tool's fill/detection logic is modified, so output filenames
 // record which version produced them (helps track down issues to a specific revision).
-const TOOL_VERSION = 'v10.4';
+const TOOL_VERSION = 'v10.5';
 const LUNCH_START_MINUTES = 12 * 60;
 const LUNCH_END_MINUTES = 13 * 60;
 
@@ -846,7 +846,8 @@ function createTimeSelect(ariaLabel, className, opts) {
     blank.textContent = '--';
     minuteSel.appendChild(blank);
   }
-  TIME_SELECT_MINUTES.forEach(m => {
+  const minutes = allowEmpty ? Array.from({length:60}, (_,i)=>i) : TIME_SELECT_MINUTES;
+  minutes.forEach(m => {
     const opt = document.createElement('option');
     opt.value = pad2(m);
     opt.textContent = pad2(m);
@@ -870,7 +871,7 @@ function createTimeSelect(ariaLabel, className, opts) {
       if (!match) return;
       const hour = Math.max(0, Math.min(23, parseInt(match[1], 10)));
       const rawMinute = Math.max(0, Math.min(59, parseInt(match[2], 10)));
-      const minute = TIME_SELECT_MINUTES.reduce((best, candidate) =>
+      const minute = minutes.reduce((best, candidate) =>
         Math.abs(candidate - rawMinute) < Math.abs(best - rawMinute) ? candidate : best
       , 0);
       hourSel.value = pad2(hour);
@@ -879,6 +880,19 @@ function createTimeSelect(ariaLabel, className, opts) {
   });
 
   return wrap;
+}
+
+function existingPartialLeave(row) {
+  if (row.inText || row.outText) return null;
+  const entries = row.leaveTexts.filter(Boolean);
+  if (entries.length !== 1) return null;
+  const match = entries[0].trim().match(/^(?:[^0-9~]*\s)?(\d\d:\d\d)\s*~\s*(\d\d:\d\d)\s*[,]\s*(\d+(?:\.\d+)?)\s*hr$/i);
+  if (!match) return null;
+  const [, leaveStart, leaveEnd, amount] = match;
+  const hours = Number(amount);
+  if (!(hours > 0 && hours < 8 && Number.isInteger(hours*2)) ||
+      leaveStart < '09:00' || leaveEnd > '18:00' || calculateLeaveHours(leaveStart, leaveEnd) !== hours) return null;
+  return { status:'hourLeave', leaveStart, leaveEnd, hours, keepDetails:true };
 }
 
 function showAttendanceModal(fileName, workRows) {
@@ -899,7 +913,7 @@ function showAttendanceModal(fileName, workRows) {
     const existingCount = workRows.filter(row => row.inText || row.outText || row.leaveTexts.some(Boolean) || row.remarkText).length;
     summary.innerHTML = '<span class="summary-chip">工作日 ' + workRows.length + ' 天</span>' +
       '<span class="summary-chip">已有紀錄 ' + existingCount + ' 天</span>' +
-      '<span class="summary-chip">上下班時間不重複</span>';
+      '<span class="summary-chip">時間不重複，請假交界除外</span>';
     listEl.appendChild(summary);
 
     workRows.forEach((r, idx) => {
@@ -917,7 +931,9 @@ function showAttendanceModal(fileName, workRows) {
       status.className = 'attendance-status';
       status.innerHTML = '<option value="preserve">保留原紀錄</option><option value="normal">正常出勤</option><option value="fullLeave">全天請假</option><option value="hourLeave">請假 N 小時</option>';
       const hasExistingData = Boolean(r.inText || r.outText || r.leaveTexts.some(Boolean) || r.remarkText);
-      status.value = hasExistingData ? 'preserve' : 'normal';
+      const partialLeave = existingPartialLeave(r);
+      if (partialLeave) status.add(new Option('只補上下班', 'fillMissing'));
+      status.value = partialLeave ? 'fillMissing' : hasExistingData ? 'preserve' : 'normal';
       if (hasExistingData) rowEl.classList.add('existing');
 
       main.append(dateEl, status);
@@ -989,7 +1005,7 @@ function showAttendanceModal(fileName, workRows) {
       const existingNote = document.createElement('div');
       existingNote.className = 'existing-note';
       existingNote.hidden = !hasExistingData;
-      existingNote.textContent = hasExistingData ? '已有紀錄，預設保留；只有明確改選其他狀態才會重新寫入。' : '';
+      existingNote.textContent = partialLeave ? '預設只補上下班。若要維持空白，請選保留原紀錄。' : hasExistingData ? '已有紀錄，預設保留；只有明確改選其他狀態才會重新寫入。' : '';
       leaveType.addEventListener('change', () => {
         otherName.hidden = leaveType.value !== 'G';
       });
@@ -1005,7 +1021,7 @@ function showAttendanceModal(fileName, workRows) {
         if (!custom) hours.value = hoursPreset.value;
         const endValue = addWorkingHours(leaveStart.value, hours.value);
         if (endValue) leaveEnd.value = endValue;
-        mirrorActualToLeave();
+        restoreOriginalTimes();
       });
       function syncHoursFromTimes() {
         const calculated = calculateLeaveHours(leaveStart.value, leaveEnd.value);
@@ -1020,17 +1036,17 @@ function showAttendanceModal(fileName, workRows) {
         const endValue = addWorkingHours(leaveStart.value, hours.value);
         if (endValue) leaveEnd.value = endValue;
         syncHoursFromTimes();
-        mirrorActualToLeave();
+        restoreOriginalTimes();
       });
       leaveEnd.addEventListener('change', () => {
         syncHoursFromTimes();
-        mirrorActualToLeave();
+        restoreOriginalTimes();
       });
       hours.addEventListener('change', () => {
         const endValue = addWorkingHours(leaveStart.value, hours.value);
         if (endValue) leaveEnd.value = endValue;
         syncHoursFromTimes();
-        mirrorActualToLeave();
+        restoreOriginalTimes();
       });
       detailToggle.addEventListener('click', () => {
         const show = leaveTimeWrap.hidden;
@@ -1053,10 +1069,10 @@ function showAttendanceModal(fileName, workRows) {
       timeWrap.append(inTime, sep, outTime);
       actualFields.append(actualLabel, timeWrap);
       let actualTouched = false;
-      function mirrorActualToLeave() {
+      function restoreOriginalTimes() {
         if (actualTouched) return;
-        inTime.value = leaveStart.value;
-        outTime.value = leaveEnd.value;
+        inTime.value = r.inText || '';
+        outTime.value = r.outText || '';
       }
       inTime.addEventListener('change', () => { actualTouched = true; rowEl.dataset.actualTouched = 'true'; });
       outTime.addEventListener('change', () => { actualTouched = true; rowEl.dataset.actualTouched = 'true'; });
@@ -1077,7 +1093,7 @@ function showAttendanceModal(fileName, workRows) {
       const note = document.createElement('div');
       note.className = 'row-note';
       note.hidden = true;
-      note.textContent = '時數假：詳細時間會自動換算時數並扣除 12:00～13:00 午休；實際上下班預設同假別時間，可自行修改。';
+      note.textContent = '時數假：詳細時間會自動換算時數並扣除 12:00～13:00 午休；上下班沿用原紀錄，兩格皆空時匯出會依剩餘時段預填，請核對實際出勤。';
 
       status.addEventListener('change', () => {
         const preserve = status.value === 'preserve';
@@ -1110,8 +1126,8 @@ function showAttendanceModal(fileName, workRows) {
           detailToggle.hidden = true;
           actualTouched = false;
           rowEl.dataset.actualTouched = 'false';
-          mirrorActualToLeave();
-          note.textContent = '時數假：詳細時間會自動換算時數並扣除 12:00～13:00 午休；實際上下班預設同假別時間，可自行修改。';
+          restoreOriginalTimes();
+          note.textContent = '時數假：詳細時間會自動換算時數並扣除 12:00～13:00 午休；上下班沿用原紀錄，兩格皆空時匯出會依剩餘時段預填，請核對實際出勤。';
         } else if (status.value === 'normal' && hasExistingData) {
           note.textContent = '重新填寫正常出勤會清除原有 D～H 請假與備註資料。';
         } else if (preserve) {
@@ -1185,7 +1201,9 @@ function showAttendanceModal(fileName, workRows) {
         }
         if (inTime) seenIn.add(inTime);
         if (outTime) seenOut.add(outTime);
-        adjustments.set(source.row, { status, leaveColumn, otherLeaveName, remark, hours, leaveStart, leaveEnd, inTime, outTime });
+        if (status === 'fillMissing') {
+          adjustments.set(source.row, existingPartialLeave(source) || { status:'preserve' });
+        } else adjustments.set(source.row, { status, leaveColumn, otherLeaveName, remark, hours, leaveStart, leaveEnd, inTime, outTime });
       });
       if (hasInvalid) {
         descEl.textContent = '請檢查紅框：結束時間須晚於開始時間；請假時數會扣除 12:00～13:00 午休，且須為 0.5–8 小時及 0.5 小時倍數；實際上下班須成對、順序正確且不可重複。';
@@ -1315,18 +1333,43 @@ function applyAttendanceAdjustments(sheetXml, dateRows, adjustments, decisions) 
     }
 
     if (adjustment.status === 'hourLeave') {
-      for (const column of ['D', 'E', 'F', 'G']) {
-        sheetXml = setCellInlineStr(sheetXml, column + row.row, column === adjustment.leaveColumn ? leaveDetail : '');
+      if (!adjustment.keepDetails) {
+        for (const column of ['D', 'E', 'F', 'G']) {
+          sheetXml = setCellInlineStr(sheetXml, column + row.row, column === adjustment.leaveColumn ? leaveDetail : '');
+        }
+        sheetXml = setCellInlineStr(sheetXml, 'H' + row.row, adjustment.remark || '');
       }
-      sheetXml = setCellInlineStr(sheetXml, 'H' + row.row, adjustment.remark || '');
       counts.hourLeaveCount++;
-      const hasBothTimes = isChronologicalPair(adjustment.inTime, adjustment.outTime);
-      if (!hasBothTimes) {
+      let clockIn = adjustment.inTime || row.inText || '';
+      let clockOut = adjustment.outTime || row.outText || '';
+      if (!clockIn && !clockOut && adjustment.hours < 8 &&
+          isChronologicalPair(adjustment.leaveStart, adjustment.leaveEnd)) {
+        const start = adjustment.leaveStart;
+        const end = adjustment.leaveEnd;
+        const morningOff = start <= '09:00';
+        const eveningOff = end >= '18:00';
+        if (!morningOff || !eveningOff) {
+          // Fixed leave boundaries can repeat. Reserve only generated minutes.
+          for (let attempt = 0; attempt < 500; attempt++) {
+            const t = randomFillTimes();
+            const first = morningOff ? (end >= '12:00' && end <= '13:00' ? '13:00' : end) : fmt(t.inH,t.inM);
+            const last = eveningOff ? (start >= '12:00' && start <= '13:00' ? '12:00' : start) : fmt(t.outH,t.outM);
+            if ((!morningOff && (usedIn.has(first) || first >= start)) ||
+                (!eveningOff && (usedOut.has(last) || last <= end)) || first >= last) continue;
+            clockIn = first;
+            clockOut = last;
+            usedIn.add(first);
+            usedOut.add(last);
+            break;
+          }
+        }
+      }
+      if (!isChronologicalPair(clockIn, clockOut)) {
         counts.pendingCount++;
         continue;
       }
-      sheetXml = setCellInlineStr(sheetXml, 'B' + row.row, adjustment.inTime);
-      sheetXml = setCellInlineStr(sheetXml, 'C' + row.row, adjustment.outTime);
+      sheetXml = setCellInlineStr(sheetXml, 'B' + row.row, clockIn);
+      sheetXml = setCellInlineStr(sheetXml, 'C' + row.row, clockOut);
       counts.filledCount++;
       continue;
     }
@@ -1448,7 +1491,7 @@ async function processFile(file) {
     a.remove();
     URL.revokeObjectURL(url);
 
-    log('「' + file.name + '」完成：寫入 ' + filledCount + ' 天（上班/下班時間各自不重複）；保留原紀錄 ' + preservedCount + ' 天；全天請假 ' + fullLeaveCount + ' 天；時數假 ' + hourLeaveCount + ' 天；灰色/非工作日略過 ' + skippedCount + ' 天' + (pendingCount ? '；待人工處理 ' + pendingCount + ' 天' : '') + ' → 已下載「' + buildOutputFilename(file.name) + '」', pendingCount ? 'warn' : 'ok');
+    log('「' + file.name + '」完成：寫入 ' + filledCount + ' 天（時數假預填時間請核對）；保留原紀錄 ' + preservedCount + ' 天；全天請假 ' + fullLeaveCount + ' 天；時數假 ' + hourLeaveCount + ' 天；灰色/非工作日略過 ' + skippedCount + ' 天' + (pendingCount ? '；待人工處理 ' + pendingCount + ' 天' : '') + ' → 已下載「' + buildOutputFilename(file.name) + '」', pendingCount ? 'warn' : 'ok');
   } catch (e) {
     log('「' + file.name + '」處理時發生錯誤，已略過。（' + (e && e.message ? e.message : e) + '）', 'err');
     console.error(e);
