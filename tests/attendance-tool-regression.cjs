@@ -125,6 +125,15 @@ async function scanWorkbook(zip) {
   check('顛倒上下班無效', !context.isChronologicalPair('18:00', '09:00'));
   check('11:00 加 2 工時得到 14:00', context.addWorkingHours('11:00', 2) === '14:00');
 
+  const seenRules = new Set();
+  for (let i = 0; i < 1000; i++) {
+    const t = context.randomFillTimes();
+    seenRules.add(t.inH);
+    check('正常日配對', t.inH === 8 ? t.outM <= 29 : t.inH === 9 && t.outM >= 31);
+    const h = context.randomFillTimes(true);
+    check('時數假只用規則一', h.inH === 8 && h.inM >= 31 && h.inM <= 59 && h.outH === 18 && h.outM >= 1 && h.outM <= 29);
+  }
+  check('兩種正常班別皆保留', seenRules.size === 2);
   for (let round = 0; round < 100; round++) {
     const usedIn = new Set();
     const usedOut = new Set();
